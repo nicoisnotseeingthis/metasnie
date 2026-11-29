@@ -680,6 +680,21 @@ def fetch_horizon_username(profile_id):
     except: pass
     return None
 
+def fetch_profile_image(name):
+    """Best-effort og:image for a profile page -- same picture Discord's own
+    link-unfurler would have shown. Cosmetic only: a failed/blocked fetch
+    just means no thumbnail, never raised or logged."""
+    if not _requests: return None
+    try:
+        url = f'https://horizon.meta.com/profile/{name}/?locale=en_US'
+        r = _requests.get(url, timeout=8, headers={
+            'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15'
+        })
+        match = re.search(r'<meta property="og:image" content="([^"]+)"', r.text)
+        if match: return match.group(1)
+    except: pass
+    return None
+
 def refresh_account_usernames(on_log=None):
     if not _requests:
         if on_log: on_log("requests not installed", "err")
@@ -1025,11 +1040,15 @@ class Engine:
             try: import winsound; winsound.Beep(1100, 150)
             except: pass
         if cfg.get("webhook_enabled") and cfg.get("webhook_url") and _requests:
-            embed = {"title": f"Available  {name}", "url": profile_url(name),
-                     "color": HOOK_COLORS["available"]}
-            tmpl = (cfg.get("webhook_template") or "").strip()
-            if tmpl: embed["description"] = tmpl.format(name=name)
-            threading.Thread(target=hook_post, args=(cfg["webhook_url"], embed), daemon=True).start()
+            def _send(url=cfg["webhook_url"]):
+                embed = {"title": f"Available  {name}", "url": profile_url(name),
+                         "color": HOOK_COLORS["available"]}
+                tmpl = (cfg.get("webhook_template") or "").strip()
+                if tmpl: embed["description"] = tmpl.format(name=name)
+                img = fetch_profile_image(name)
+                if img: embed["thumbnail"] = {"url": img}
+                hook_post(url, embed)
+            threading.Thread(target=_send, daemon=True).start()
 
 class Toggle(tk.Canvas):
     TW, TH, KR = 44, 22, 8
