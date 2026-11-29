@@ -87,17 +87,20 @@ def _hook_ready():
 def send_claimed(name, acct=""):
     if not _hook_ready():
         return
-    M.hook_post(
-        CFG["webhook_url"],
-        {
+
+    def _send():
+        embed = {
             "title": f"Claimed  {name}",
             "url": M.profile_url(name),
             "color": M.HOOK_COLORS["claimed"],
             "fields": [{"name": "Account", "value": f"`{acct}`" if acct else "\u2014", "inline": True}],
-        },
-        content="@everyone",
-        ping=True,
-    )
+        }
+        img = M.fetch_profile_image(name)  # best-effort; a slow/failed fetch never blocks claiming
+        if img:
+            embed["thumbnail"] = {"url": img}
+        M.hook_post(CFG["webhook_url"], embed, content="@everyone", ping=True)
+
+    threading.Thread(target=_send, daemon=True).start()
 
 
 REPORT_EVERY = float(os.environ.get("REPORT_HOURS") or CFG.get("report_hours", 4)) * 3600
