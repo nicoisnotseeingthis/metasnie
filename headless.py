@@ -1,6 +1,7 @@
 import os
 import sys
 import time
+import collections
 import json
 import subprocess
 import threading
@@ -66,35 +67,38 @@ def log(msg, tag="info"):
         return
     print(f"[{time.strftime('%H:%M:%S')}] [{tag}] {msg}", flush=True)
 
-def send_hook(content):
-    if not CFG.get("webhook_enabled") or not CFG.get("webhook_url"):
-        return
-    try:
-        import requests as _requests
+_claim_seen = {}
+_claim_lock = threading.Lock()
 
-        _requests.post(
-            CFG["webhook_url"],
-            json={
-                "content": content,
-                "allowed_mentions": {"parse": ["everyone"]},
-            },
-            timeout=5,
-        )
-    except Exception:
-        pass
 
-def send_available(name):
-    tpl = CFG.get(
-        "webhook_template",
-        "**Available** `{name}` — https://horizon.meta.com/profile/{name}/",
-    )
-    send_hook(tpl.format(name=name))
+def _first_claim(name, window=20):
+    now = time.time()
+    with _claim_lock:
+        if now - _claim_seen.get(name, 0) < window:
+            return False
+        _claim_seen[name] = now
+        return True
+
+
+def _hook_ready():
+    return bool(CFG.get("webhook_enabled") and CFG.get("webhook_url"))
+
 
 def send_claimed(name, acct=""):
-    send_hook(
-        f"@everyone **Successfully claimed `{name}`!** (acct: {acct}) — "
-        f"https://horizon.meta.com/profile/{name}/"
+    if not _hook_ready():
+        return
+    M.hook_post(
+        CFG["webhook_url"],
+        {
+            "title": f"Claimed  {name}",
+            "url": M.profile_url(name),
+            "color": M.HOOK_COLORS["claimed"],
+            "fields": [{"name": "Account", "value": f"`{acct}`" if acct else "\u2014", "inline": True}],
+        },
+        content="@everyone",
+        ping=True,
     )
+
 
 REPORT_EVERY = float(os.environ.get("REPORT_HOURS") or CFG.get("report_hours", 4)) * 3600
 STATS_FILE = os.path.join("state", "stats.json")
@@ -119,16 +123,25 @@ def save_stats():
     except Exception:
         pass
 
+def _top(names, cap=10):
+    items = collections.Counter(names).most_common()
+    if not items:
+        return "\u2014"
+    out = ", ".join(f"`{n}`" + (f" \u00d7{k}" if k > 1 else "") for n, k in items[:cap])
+    extra = len(items) - cap
+    return out + (f"  +{extra} more" if extra > 0 else "")
+
+
 def build_report():
     hrs = max((time.time() - stats["since"]) / 3600, 0.01)
     cps = stats["checks"] / stats["runtime"] if stats["runtime"] > 0 else 0
     uniq = sorted(set(stats["found"]))
-    lines = [
-        f"**Update** — last {hrs:.1f}h",
-        f"Checks: **{stats['checks']:,}** (avg {cps:.0f}/s) across {len(NAMES)} names, {stats['runs']} run(s)",
-        f"Available (confirmed): **{len(uniq)}**" + (f" — {', '.join(f'`{n}`' for n in uniq[:20])}" if uniq else ""),
-        f"Claimed: **{len(stats['claims'])}**" + (f" — {', '.join(f'`{n}`' for n in stats['claims'])}" if stats["claims"] else ""),
-        f"Claim attempts: {stats['attempts']} | throttle events: {stats['throttled']} | false positives filtered: {stats['false_pos']}",
+    claimed = stats["claims"]
+    fields = [
+        {"name": "Checks", "value": f"**{stats['checks']:,}**\n{cps:.0f}/s avg \u00b7 {len(NAMES):,} names", "inline": True},
+        {"name": "Available", "value": f"**{len(uniq)}** confirmed\n{_top(uniq)}", "inline": True},
+        {"name": "Claimed", "value": f"**{len(set(claimed))}** unique\n{_top(claimed)}", "inline": True},
+        {"name": "Claims", "value": f"{stats['attempts']} shots \u00b7 {stats['throttled']} throttled \u00b7 {stats['false_pos']} false positives filtered", "inline": False},
     ]
     eng = globals().get("engine")
     if eng is not None:
@@ -137,16 +150,23 @@ def build_report():
             p50, p95 = lat[len(lat) // 2] * 1000, lat[int(len(lat) * 0.95)] * 1000
             ans = max(stats["checks"] - stats["timeouts"], 0)
             tpct = 100 * stats["timeouts"] / max(stats["checks"], 1)
-            lines.append(f"Check latency p50 {p50:.0f}ms / p95 {p95:.0f}ms | answered {ans / max(stats['runtime'], 1):.0f}/s | timeouts {tpct:.0f}% | limit {eng._limit}")
+            fields.append({"name": "Speed", "value": f"p50 **{p50:.0f}ms** \u00b7 p95 {p95:.0f}ms\n{ans / max(stats['runtime'], 1):.0f}/s answered \u00b7 {tpct:.0f}% timeouts \u00b7 limit {eng._limit}", "inline": False})
         if M.CLAIM_LAT:
             cl = sorted(M.CLAIM_LAT)
-            lines.append(f"Detect to first claim: median {cl[len(cl) // 2]:.1f}ms, worst {cl[-1]:.1f}ms ({len(cl)} shots)")
-    return "\n".join(lines)
+            fields.append({"name": "Detect \u2192 claim", "value": f"median **{cl[len(cl) // 2]:.0f}ms** \u00b7 worst {cl[-1]:.0f}ms", "inline": False})
+    return {
+        "title": f"Update \u2014 last {hrs:.1f}h",
+        "color": M.HOOK_COLORS["update"],
+        "fields": fields,
+        "footer": {"text": f"{stats['runs']} run(s)"},
+    }
+
 
 def post_report():
-    msg = build_report()
-    log(msg.replace("\n", " | "), "report")
-    send_hook(msg)
+    embed = build_report()
+    log(" | ".join(f"{f['name']}: {f['value']}".replace("\n", " ") for f in embed["fields"]), "report")
+    if _hook_ready():
+        M.hook_post(CFG["webhook_url"], embed)
     stats.clear(); stats.update(_fresh_stats()); stats["runs"] = 1
     save_stats()
 
@@ -180,7 +200,7 @@ _orig_change = M.MetaUsernameSniper.change
 def _patched_change(self, name, retries=3, retry_delay=0.15):
     res = _orig_change(self, name, retries, retry_delay)
     stats["attempts"] += 1
-    if res.get("success"):
+    if res.get("success") and _first_claim(name):
         stats["claims"].append(name)
         acct = self.cred.get("username") or self.profile_id[:8]
         send_claimed(name, acct)

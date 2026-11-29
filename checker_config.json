@@ -6,7 +6,7 @@
   "sound_alert": false,
   "webhook_enabled": true,
   "webhook_url": "https://discordapp.com/api/webhooks/1527418214785618011/3J-uH4K3dVHkTCJprr0ypj5jvcok55Xx3LZK5eDPWpnpJTOs_fwbEWgJ9SnsHjfIc295",
-  "webhook_template": "**Available** `{name}` \u2014 https://horizon.meta.com/profile/{name}/",
+  "webhook_template": "",
   "cycle_delay": 0,
   "selected_list": "lists\\text_content.txt",
   "timeout_total": 1.5,
