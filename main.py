@@ -85,7 +85,7 @@ CFG_DEF  = {
     "concurrency": 500, "loop_mode": True, "snipe_mode": False,
     "copy_clipboard": True, "sound_alert": True,
     "webhook_enabled": False, "webhook_url": "",
-    "webhook_template": "**Available** `{name}`",
+    "webhook_template": "",
     "cycle_delay": 0, "selected_list": "",
     "timeout_total": 0.5, "timeout_connect": 0.1,
     "theme_hue": 270, "theme_sat": 0.92, "opacity": 1.0, "preset": "Purple",
@@ -123,6 +123,23 @@ def names_load(path):
             with open(path, "w", encoding="utf-8") as f: f.write("\n".join(out) + "\n")
         return out
     except: return []
+
+HOOK_NAME = "Horizon"
+HOOK_COLORS = {"claimed": 0x2ECC71, "available": 0x3498DB, "rename": 0xF1C40F, "update": 0x5865F2}
+
+def profile_url(name):
+    return f"https://horizon.meta.com/profile/{name}/"
+
+def hook_post(url, embed=None, content=None, ping=False):
+    if not (url and _requests): return
+    payload = {"username": HOOK_NAME,
+               "allowed_mentions": {"parse": ["everyone"] if ping else []}}
+    if content: payload["content"] = content
+    if embed:
+        embed.setdefault("timestamp", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        payload["embeds"] = [embed]
+    try: _requests.post(url, json=payload, timeout=5)
+    except Exception: pass
 
 def parse_status(code, location, final_url, name):
     slug = f"/profile/{name}"
@@ -990,15 +1007,13 @@ class Engine:
             items, self._case_q, self._case_timer = self._case_q, [], None
         if not items: return
         url = self.cfg["webhook_url"]
-        lines = [f"`@{o}` changed to `@{n}`" for o, n in items]
-        chunk = ""
-        for ln in lines + [None]:
-            if ln is None or len(chunk) + len(ln) + 1 > 1800:
-                if chunk:
-                    try: _requests.post(url, json={"content": chunk}, timeout=4)
-                    except: pass
-                chunk = ""
-            if ln: chunk += ln + "\n"
+        shown = items[:15]
+        desc = "\n".join(f"`@{o}`  \u2192  `@{n}`" for o, n in shown)
+        if len(items) > len(shown): desc += f"\n\u2026and {len(items) - len(shown)} more"
+        embed = {"title": "Capitalisation changed" + (f" ({len(items)})" if len(items) > 1 else ""),
+                 "description": desc, "color": HOOK_COLORS["rename"]}
+        if len(items) == 1: embed["url"] = profile_url(items[0][1])
+        hook_post(url, embed)
 
     def _notify(self, name):
         cfg = self.cfg
@@ -1010,10 +1025,11 @@ class Engine:
             try: import winsound; winsound.Beep(1100, 150)
             except: pass
         if cfg.get("webhook_enabled") and cfg.get("webhook_url") and _requests:
-            def _send_hook(url=cfg["webhook_url"], msg=cfg.get("webhook_template","**AVAILABLE** `{name}`").format(name=name)):
-                try: _requests.post(url, json={"content": msg}, timeout=4)
-                except: pass
-            threading.Thread(target=_send_hook, daemon=True).start()
+            embed = {"title": f"Available  {name}", "url": profile_url(name),
+                     "color": HOOK_COLORS["available"]}
+            tmpl = (cfg.get("webhook_template") or "").strip()
+            if tmpl: embed["description"] = tmpl.format(name=name)
+            threading.Thread(target=hook_post, args=(cfg["webhook_url"], embed), daemon=True).start()
 
 class Toggle(tk.Canvas):
     TW, TH, KR = 44, 22, 8
@@ -1445,8 +1461,9 @@ class App(tk.Tk):
         if not url: messagebox.showwarning("No URL", "Enter a webhook URL first."); return
         if not _requests: messagebox.showerror("Missing", "requests not installed."); return
         try:
-            tmpl = self._hook_tmpl.get("1.0", "end").strip() or "**AVAILABLE** `{name}`"
-            r = _requests.post(url, json={"content": tmpl.format(name="TestUser")}, timeout=5)
+            r = _requests.post(url, json={"username": HOOK_NAME, "embeds": [
+                {"title": "Available  TestUser", "url": profile_url("TestUser"),
+                 "color": HOOK_COLORS["available"]}]}, timeout=5)
             if r.status_code in (200, 204): messagebox.showinfo("OK", f"Sent ({r.status_code})")
             else: messagebox.showwarning("Failed", f"{r.status_code}: {r.text[:200]}")
         except Exception as e: messagebox.showerror("Error", str(e))
