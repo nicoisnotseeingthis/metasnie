@@ -2348,6 +2348,6 @@ Sacred
 Primal
 Wicked
 Fierce
-vandal
+Vandal
 outlaw
 Pirate
