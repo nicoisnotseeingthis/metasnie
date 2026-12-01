@@ -1312,7 +1312,7 @@ gate
 Gift
 Glad
 GOAL
-Golf
+golf
 good
 Grid
 Grow
