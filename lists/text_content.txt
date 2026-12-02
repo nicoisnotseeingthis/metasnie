@@ -614,7 +614,7 @@ JaR
 jog
 Kit
 Lap
-mop
+Mop
 Nap
 Nod
 now
@@ -2318,7 +2318,7 @@ Galaxy
 meteor
 zenith
 Cosmic
-planet
+Planet
 Saturn
 Apollo
 Gemini
