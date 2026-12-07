@@ -2318,7 +2318,7 @@ Galaxy
 meteor
 zenith
 Cosmic
-Planet
+planet
 Saturn
 Apollo
 Gemini
