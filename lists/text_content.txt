@@ -220,7 +220,7 @@ drew
 Eric
 gabe
 Hugo
-Ivan
+ivan
 joel
 Jose
 Juan
@@ -909,7 +909,7 @@ drone
 Elbow
 Elder
 Emoji
-Entry
+ENTRY
 Fable
 Fence
 Ferry
