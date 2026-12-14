@@ -614,7 +614,7 @@ JaR
 jog
 Kit
 Lap
-MOP
+mop
 Nap
 Nod
 now
