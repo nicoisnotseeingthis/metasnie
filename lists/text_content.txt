@@ -909,7 +909,7 @@ drone
 Elbow
 Elder
 Emoji
-ENTRY
+Entry
 Fable
 Fence
 Ferry
