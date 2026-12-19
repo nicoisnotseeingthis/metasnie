@@ -56,7 +56,7 @@ gay
 gem
 God
 guy
-HARD
+Hard
 Hell
 Hex
 hey
