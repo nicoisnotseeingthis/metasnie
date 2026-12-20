@@ -1175,7 +1175,7 @@ ear
 EAT
 egg
 eYe
-fan
+FAN
 fat
 fig
 fit
