@@ -14,7 +14,7 @@ buff
 Bun
 bro
 but
-Bye
+bye
 calm
 can
 car
