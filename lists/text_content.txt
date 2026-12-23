@@ -2067,7 +2067,7 @@ mango
 Bunny
 kitty
 puppy
-Cookie
+cookie
 coffee
 Heaven
 Prince
