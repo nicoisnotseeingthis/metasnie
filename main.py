@@ -785,23 +785,27 @@ class Engine:
 
         tc = float(cfg.get("timeout_total", 0) or 0)
         cc = float(cfg.get("timeout_connect", 0) or 0)
-        tc = tc if 0 < tc <= 10 else 1.5
-        cc = cc if 0 < cc <= 10 else 1.0
+        # Long total timeout: on a throttled IP many real answers arrive after
+        # 1-5s, so a short timeout cancels them and the adapter mistakes that for
+        # throttling. Hedging (below) gives speed instead of a short timeout.
+        tc = tc if 0 < tc <= 30 else 8.0
+        cc = cc if 0 < cc <= 30 else 3.0
+        self._hedge_delay = float(cfg.get("hedge_delay", 0.35) or 0.35)
 
         conc = int(cfg.get("concurrency", 0) or 0)
         conc = conc if 0 < conc <= 512 else 64
-        min_conc = max(1, int(cfg.get("min_concurrency", 8) or 8))
-        self._limit = min(conc, max(min_conc, 24))
+        min_conc = max(1, int(cfg.get("min_concurrency", 16) or 16))
+        self._limit = min(conc, max(min_conc, 32))
         self._pause_until = 0.0
         self._win_ok = self._win_to = 0
         loop_mode = cfg.get("loop_mode", True)
-        self.on_log(f"{len(names)} names — HEAD x{conc} in flight, {tc}s timeout", "info")
+        self.on_log(f"{len(names)} names — HEAD x{conc} in flight, {tc}s timeout, {self._hedge_delay*1000:.0f}ms hedge", "info")
 
         _timeout = aiohttp.ClientTimeout(total=tc, connect=cc)
         _hdrs = {"User-Agent": "Mozilla/5.0", "Accept-Language": "en-US",
                  "Connection": "keep-alive", "Accept-Encoding": "identity"}
         conn = aiohttp.TCPConnector(
-            limit=conc + 80, limit_per_host=conc + 80,
+            limit=conc * 2 + 80, limit_per_host=conc * 2 + 80,
             use_dns_cache=True, ttl_dns_cache=600,
             keepalive_timeout=120, enable_cleanup_closed=True, ssl=False,
         )
@@ -886,10 +890,38 @@ class Engine:
             except: pass
         self.running = False; self.on_status("stopped"); self.on_log("stopped", "info")
 
-    async def _head(self, session, name, proxy=None):
+    async def _head_once(self, session, name, proxy=None):
         url = f"https://horizon.meta.com/profile/{name}/"
         async with session.head(url, allow_redirects=False, proxy=proxy) as r:
             return parse_status(r.status, r.headers.get("Location", ""), url, name)
+
+    async def _head(self, session, name, proxy=None):
+        # Hedged probe: if the first HEAD hasn't answered within _hedge_delay,
+        # fire a backup on a fresh connection and take whichever returns first.
+        # A stalled socket no longer pins the slot for the full timeout, and a
+        # slow-but-real answer still counts (it is raced, not cancelled early).
+        attempts = []
+        try:
+            attempts.append(asyncio.ensure_future(self._head_once(session, name, proxy)))
+            done, _ = await asyncio.wait(set(attempts), timeout=self._hedge_delay)
+            # Hedge when the first attempt stalled past the window, or failed fast
+            # (short-circuit keeps .exception() off a still-pending task).
+            if not done or attempts[0].exception() is not None:
+                attempts.append(asyncio.ensure_future(self._head_once(session, name, proxy)))
+            pending = set(attempts)
+            last_err = None
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for d in done:
+                    try:
+                        return d.result()
+                    except Exception as e:
+                        last_err = e
+            raise last_err if last_err is not None else asyncio.TimeoutError()
+        finally:
+            for t in attempts:
+                if not t.done():
+                    t.cancel()
 
     @staticmethod
     def _case_variants(name, cap=64):
