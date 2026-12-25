@@ -9,8 +9,8 @@
   "webhook_template": "",
   "cycle_delay": 0,
   "selected_list": "lists\\text_content.txt",
-  "timeout_total": 1.5,
-  "timeout_connect": 1.0,
+  "timeout_total": 8.0,
+  "timeout_connect": 3.0,
   "theme_hue": 340,
   "theme_sat": 0.95,
   "opacity": 1.0,
@@ -20,5 +20,7 @@
   "snipe_burst": 3,
   "snipe_rounds": 12,
   "snipe_interval": 0.05,
-  "report_hours": 4
+  "report_hours": 4,
+  "hedge_delay": 0.35,
+  "min_concurrency": 16
 }
