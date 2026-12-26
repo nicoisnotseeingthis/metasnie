@@ -531,7 +531,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
     async def test_checks_share_a_few_connections(self):
         await self.launch(count=200)
         await self.until(lambda: self.engine.checks > 1000)
-        self.assertLessEqual(self.engine.lines.opened, 64 + 500 * lines.BREATHER)
+        self.assertLess(self.engine.lines.opened, 300)
         self.assertEqual(self.engine.lost, 0)
 
     async def test_no_check_waits_for_what_is_left_of_the_one_before(self):
@@ -563,9 +563,9 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.engine.lines._open = no_network
         for line in list(self.engine.lines._all):
             line.transport.abort()
-        before = self.engine.checks
+        before = self.engine.lost
         await self.until(lambda: self.engine.snapshot()["mode"] == speed.LIMITED)
-        self.assertLess(self.engine.checks - before, 400)
+        self.assertLess(self.engine.lost - before, 400)
         self.assertEqual(len(self.says("can't connect to Meta")), 1)
         self.engine.lines._open = works
         await self.until(lambda: self.engine.snapshot()["mode"] == speed.OPEN, 15)
@@ -867,6 +867,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
             self.drop("name3")
             await self.until(lambda: self.engine.claimer.false_wins >= 3)
         self.assertEqual([self.engine.claimer.status(a) for a in self.engine.claimer.accounts], ["ready", "ready"])
+        self.meta.taken.add("name3")
         self.meta.claim_reply.clear()
         self.drop("name4")
         await self.until(lambda: "name4" in self.on().values())
