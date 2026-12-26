@@ -10,6 +10,20 @@ from aiohttp import web
 TOKENS = 'DTSGInitialData",[],{"token":"dtsg-%s"} "LSD",[],{"token":"lsd-%s"} "client_revision":1 "haste_session":"h"'
 
 
+def refusal(code, text):
+    """The two replies the real Meta gives when it doesn't hand a name out, word for word."""
+    return {"data": {"fxim_update_identity_username": {"error": {
+        "title": "Something Went Wrong", "description": text, "button_text": "OK", "error_code": code,
+        "mutation_error_requires_reauth": {
+            "__isFXCALSettingsMutationReturnData": "FXCALSettingsMutationErrorRequiresReauth", "success": False,
+            "should_see_new_passwordless_flow": False, "reauth_account_ids_and_type": [], "reauth_accounts": [],
+            "reauth_custom_flow": None, "web_reauth": None}}}}}
+
+
+REFUSED = refusal("USERNAME_VALIDATION_FAILED", "Username is not available")
+LATER = refusal("GENERIC_ERROR", "Please try again later.")
+
+
 class FakeMeta:
     def __init__(self):
         self.taken = set()              # exact spelling, like the real profile links
@@ -18,6 +32,9 @@ class FakeMeta:
         self.mode = "normal"            # "bounce" = every name looks free, "silent" = no answers, "busy" = HTTP 429
         self.quota = None               # requests left before it goes silent
         self.delay = self.claim_delay = 0.0
+        self.opens = {}                 # name -> when Meta starts to hand it out, even if it looks free before that
+        self.handover = 0.0             # seconds a claim takes. Others for that name hear "try again later" meanwhile
+        self.going_through = set()
         self.claim_reply = {}           # profile id (or "*") -> reply used instead of the real behaviour
         self.pages_down = False
         self.page_lag = 0.0             # seconds until a new name shows up on the profile page
@@ -100,9 +117,16 @@ class FakeMeta:
         fixed = self.claim_reply.get(form["av"], self.claim_reply.get("*"))
         if fixed is not None:
             return self._say(fixed)
-        if not self.is_free(name):
-            return self._say({"data": {"fxim_update_identity_username": {"error": {
-                "error_code": "USERNAME_VALIDATION_FAILED", "description": "Username is not available"}}}})
+        key = name.lower()
+        if key in self.going_through:
+            await asyncio.sleep(self.handover * 0.7)
+            return self._say(LATER)
+        if not self.is_free(name) or time.perf_counter() < self.opens.get(key, 0):
+            return self._say(REFUSED)
+        if self.handover:
+            self.going_through.add(key)
+            await asyncio.sleep(self.handover)
+            self.going_through.discard(key)
         self.taken.discard(acc["name"])
         self.taken.add(name)
         acc.update(before=acc["name"], since=time.perf_counter(), name=name)

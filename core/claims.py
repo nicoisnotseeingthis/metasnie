@@ -13,6 +13,7 @@ WARM_EVERY = 15
 REST = 180                  # how long an account keeps a fresh name before the next one may replace it
 HANDS_OFF = 600             # how long nobody touches a name that one of our accounts let go of
 LAST_IN_LINE = 6 * 3600
+KEEP_TRYING = 2.0           # Meta often hands a name out only a second or two after it starts to look free
 VERIFY_DELAYS = (0.2, 0.4, 0.8, 1.5, 3.0, 6.0)
 NO_ACCOUNT = "no account"
 
@@ -377,10 +378,12 @@ class Claimer:
         if not first:
             return Result(NO_ACCOUNT, self._why_nobody(key))
         used = [first]
+        interval = interval or self.cfg["snipe_interval"]
+        seconds = interval * (self.cfg["snipe_rounds"] if rounds is None else rounds)
+        extra = KEEP_TRYING if rounds is None and seconds else 0.0
         try:
             acc, kind, detail, doubted = await self._volley(name, used, seen_at, 1 if gentle else self.cfg["snipe_burst"],
-                                                            self.cfg["snipe_rounds"] if rounds is None else rounds,
-                                                            interval or self.cfg["snipe_interval"], by_hand)
+                                                            interval, seconds, extra, by_hand)
             if kind != meta.WON:
                 return Result(kind, detail, acc)
             self._let_go([a for a in used if a is not acc])
@@ -400,12 +403,15 @@ class Claimer:
             acc.target = None
         self._idle.set()
 
-    async def _volley(self, name, used, seen_at, burst, rounds, interval, by_hand):
-        """One account fires. Another one joins if that account has a problem, and once if the name was refused,
-        because that can be about the account too."""
-        pending, usable, errors = set(), [], collections.Counter()
+    async def _volley(self, name, used, seen_at, burst, interval, seconds, extra, by_hand):
+        """One account fires, every `interval` at first and half as often in the extra time. Another one joins if that
+        account has a problem, and once if the name was refused, because that can be about the account too."""
+        pending, usable, errors, later = set(), [], collections.Counter(), collections.Counter()
         refused, doubted = [], []
         best = (None, meta.ERROR, "no answer")
+        start = time.monotonic()
+        slower_at, until = start + seconds, start + seconds + extra
+        latest, next_at, turn = until + 4, start + interval, 0
 
         def shoot(acc, seen=None):
             acc.in_flight += 1
@@ -418,10 +424,12 @@ class Claimer:
             for n in range(burst):
                 shoot(acc, None if n else seen)
 
+        def more_to_come():
+            return bool(usable) and next_at < until + interval / 2
+
         join(used[0], seen_at)
-        next_at, turn = time.monotonic() + interval, 0
         while True:
-            more = rounds > 0 and bool(usable)
+            more = more_to_come()
             if not pending and not more:
                 other = self._pick(name.lower(), by_hand) if len(refused) == 1 and not doubted else None
                 if not other:
@@ -438,27 +446,30 @@ class Claimer:
                 acc, kind, detail = task.result()
                 if kind == meta.WON:
                     return acc, kind, detail, doubted
-                if kind == meta.REJECTED:
+                if kind in (meta.REJECTED, meta.LATER):
                     acc.strikes = errors[acc] = 0
+                    later[acc] = later[acc] + 1 if kind == meta.LATER else 0
+                    if kind == meta.LATER:
+                        until = max(until, min(time.monotonic() + 1, latest))
                     if acc not in refused:
                         refused.append(acc)
                 else:
                     errors[acc] += 1
                     if errors[acc] == 1:
                         self._log(f"{acc.label}: {detail}", "err")
-                    if kind == meta.ERROR:
-                        if errors[acc] < 3 and rounds <= 0:
+                    if acc in usable:
+                        if kind != meta.ERROR:
+                            usable.remove(acc)
+                            self._cool_down(acc, kind)
+                        elif errors[acc] < 3 and not more_to_come():
                             shoot(acc)
-                    elif acc in usable:
-                        usable.remove(acc)
-                        self._cool_down(acc, kind)
-                if kind == meta.REJECTED or best[0] is None:
+                if kind in (meta.REJECTED, meta.LATER) or best[0] is None:
                     best = (acc, kind, detail)
-            if all(errors[a] >= max(2, burst) for a in usable) and (other := self._pick(name.lower(), by_hand)):
+            stuck = all(errors[a] >= max(2, burst) or later[a] > burst + 1 for a in usable)
+            if stuck and (other := self._pick(name.lower(), by_hand)):
                 join(other)
             if more and usable and time.monotonic() >= next_at:
-                rounds -= 1
-                next_at = max(next_at + interval, time.monotonic())
+                next_at = max(next_at + (interval if next_at < slower_at else 2 * interval), time.monotonic())
                 for _ in usable:
                     turn += 1
                     acc = usable[turn % len(usable)]

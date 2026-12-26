@@ -11,7 +11,7 @@ API = ACCOUNTS + "/api/graphql/"
 
 TAKEN, FREE, RATE, UNKNOWN = "taken", "free", "rate", "unknown"
 
-WON, REJECTED, COOLDOWN, LOGIN, ERROR = "won", "rejected", "cooldown", "login", "error"
+WON, REJECTED, LATER, COOLDOWN, LOGIN, ERROR = "won", "rejected", "later", "cooldown", "login", "error"
 
 CLAIM_OP = ("useFXIMUpdateUsernameMutation", "9672408826128267")
 VALIDATE_OP = ("useFXIMUsernameValidatorBaseQuery", "9751320178292067")
@@ -129,20 +129,17 @@ def read_json(text):
     return json.loads(text)
 
 
-_COOL = ("try again later", "rate limit", "rate_limit", "too many", "too fast", "spam", "flood",
-         "temporarily", "blocked", "limit")
-_LOGIN = ("log in", "logged out", "not logged", "login", "session", "reauth", "1357001")
+_KINDS = (
+    (REJECTED, ("username_validation_failed", "not available")),
+    (COOLDOWN, ("too many", "too fast", "limit", "spam", "flood", "temporarily", "blocked")),
+    (LOGIN, ("log in", "logged out", "not logged", "login", "session", "reauth", "1357001")),
+    (LATER, ("generic_error",)),    # a claim for this name is going through right now, nearly always one of our own
+    (COOLDOWN, ("try again later",)))
 
 
 def _classify(text):
     low = text.lower()
-    if "username_validation_failed" in low or "not available" in low:
-        return REJECTED
-    if any(w in low for w in _COOL):
-        return COOLDOWN
-    if any(w in low for w in _LOGIN):
-        return LOGIN
-    return ERROR
+    return next((kind for kind, words in _KINDS if any(w in low for w in words)), ERROR)
 
 
 def _describe(err):
@@ -170,7 +167,7 @@ def read_claim(code, text):
             reauth = err.get("mutation_error_requires_reauth") if isinstance(err, dict) else None
             what = _describe(err)
             kind = _classify(what)
-            if kind == ERROR and isinstance(reauth, dict) and (reauth.get("reauth_accounts") or reauth.get("web_reauth")):
+            if kind in (ERROR, LATER) and isinstance(reauth, dict) and (reauth.get("reauth_accounts") or reauth.get("web_reauth")):
                 kind = LOGIN
             return kind, what
     problems = body.get("errors") or ([body] if body.get("error") else None)
