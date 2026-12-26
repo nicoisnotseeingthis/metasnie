@@ -1,0 +1,74 @@
+# Temporary. Checks 11 names once to see whether Meta keeps connections open. Uses no accounts, secrets or Discord.
+name: connection test
+
+on:
+  push:
+    branches: [claude/gifted-ptolemy-vb1ram]
+    paths: ['.github/workflows/connection_test.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -r requirements.txt
+      - name: Own tests
+        run: python -m unittest tests.test_core tests.test_headless
+      - name: Eleven names over one connection
+        if: always()
+        run: |
+          python - <<'PY'
+          import asyncio, random, re, secrets, time
+          from core import engine, lines, meta
+
+          PAUSES = (0, 0, 0, 0, 0, 1, 3, 8, 15, 25, 45)
+
+          async def addresses(found):
+              while True:
+                  for info in await asyncio.get_running_loop().getaddrinfo("horizon.meta.com", 443, type=1):
+                      found.add(info[4][0])
+                  await asyncio.sleep(5)
+
+          async def main():
+              found = set()
+              watch = asyncio.ensure_future(addresses(found))
+              names = [n.strip() for n in open("lists/text_content.txt") if n.strip()]
+              tests = [(n, meta.TAKEN) for n in random.sample(names, 10)] + [("zq" + secrets.token_hex(5), meta.FREE)]
+              random.shuffle(tests)
+              pool = lines.Lines(meta.HORIZON, meta.CHECK_HEADERS, engine.tls_context(), 5)
+              keep, right = pool._keep_cookies, 0
+              heads = []
+              pool._keep_cookies = lambda head: (heads.append(head), keep(head))
+              line = None
+              for pause, (name, expected) in zip(PAUSES, tests):
+                  await asyncio.sleep(pause)
+                  start = time.perf_counter()
+                  line = pool.take()
+                  new = line is None
+                  try:
+                      line = line or await pool.dial()
+                      code, where = await pool.ask(line, meta.profile_path(name).encode(), 5)
+                  except (OSError, asyncio.TimeoutError) as e:
+                      print(f"after {pause:>2}s: {type(e).__name__} {e}")
+                      continue
+                  status = meta.parse_status(code, where, name)
+                  right += status == expected
+                  print(f"after {pause:>2}s: {'new connection' if new else 'same connection'}  HTTP {code}  {status:<9} "
+                        f"{'as expected' if status == expected else 'NOT expected'}  {(time.perf_counter() - start) * 1000:.0f}ms")
+              fields = [x.split(b":", 1) for x in heads[0].split(b"\r\n")[1:]]
+              print("reply fields:", ", ".join(k.decode() for k, _ in fields))
+              print("connection field:", [v.decode().strip() for k, v in fields if k.lower() == b"connection"])
+              print("length given:", any(k.lower() in (b"content-length", b"transfer-encoding") for k, _ in fields))
+              print(f"{right} of {len(tests)} as expected, {pool.opened} connection(s) used, {len(found)} address(es) seen in DNS")
+              watch.cancel()
+              pool.close()
+
+          asyncio.run(main())
+          PY
