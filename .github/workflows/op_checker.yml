@@ -41,7 +41,7 @@ jobs:
       - name: Restore update-report stats
         uses: actions/cache/restore@v4
         with:
-          path: state/stats.json
+          path: state/
           key: stats-${{ github.run_id }}
           restore-keys: stats-
 
@@ -55,5 +55,5 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: state/stats.json
+          path: state/
           key: stats-${{ github.run_id }}

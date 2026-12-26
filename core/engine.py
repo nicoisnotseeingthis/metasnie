@@ -1,0 +1,634 @@
+import asyncio
+import collections
+import random
+import secrets
+import ssl
+import time
+
+import aiohttp
+
+from . import config, meta
+from .claims import Claimer, wait_until
+from .discord import Discord
+from .lines import Lines
+from .names import NameBook
+from .speed import BLOCKED, LIMITED, OPEN, Speed
+from .storage import DamagedFile
+
+ANNOUNCE_AGAIN = 12 * 3600
+CARRY_ON_AFTER = 5
+UNCONFIRMED_PER_MINUTE = 6
+CLAIMABLE = ("SUCCESS", "OK_GENERIC")
+WHY_NOT = {"ERROR_COLLISION": "taken", "ERROR_INVALID": "not a valid name", "ERROR_RESERVED": "reserved by Meta"}
+
+
+class NoLine(Exception):
+    """A new connection could not be opened."""
+
+
+def tls_context():
+    context = ssl.create_default_context()
+    context.set_alpn_protocols(["http/1.1"])
+    try:
+        import certifi
+        context.load_verify_locations(certifi.where())
+    except (ImportError, OSError):
+        pass
+    return context
+
+
+class Engine:
+    def __init__(self, cfg, emit, store=None, memory_file=None):
+        self.cfg, self._emit = cfg, emit
+        self._store, self._memory_file = store, memory_file
+        self.book = self.speed = self.dial = self.lines = self.claimer = self.discord = None
+        self.running = self.paused = False
+        self.found = self.claimed = self.renamed = 0
+        self.checks = self.lost = self.blocks = 0
+        self.latencies = collections.deque(maxlen=2000)
+        self._tls = None
+        self._session = None
+        self._checks, self._decisions = set(), set()
+        self._in_flight = self._dialing = 0
+        self._slot = None
+        self._run = None
+        self._handling = set()
+        self._fires = collections.deque()
+        self._picks = collections.deque(maxlen=31)
+        self._announced = {}
+        self._recent = collections.deque(maxlen=5)
+        self._taken = collections.deque(maxlen=12)
+        self._last_free = -1e9
+        self._told_at = {}
+        self._starved_at = -1e9
+        self._mode = OPEN
+
+    def emit(self, kind, **info):
+        if kind == "login" and self.discord:
+            self.discord.problem("Account login expired",
+                                 f"`{info['account']}` can't claim until you add a fresh fs token.")
+        self._emit(kind, **info)
+
+    def log(self, text, tag="info"):
+        self._emit("log", text=text, tag=tag)
+
+    # ---- life cycle
+
+    async def open(self):
+        self._slot = asyncio.Event()
+        self._tls = tls_context()
+        self.load_names()
+        self.claimer = Claimer(self.cfg, self.emit, self._wanted, self._store, self._tls)
+        self.discord = Discord(self.cfg, self.log, self.claimer.profile_image)
+        await self.discord.start()
+        await self.claimer.start()
+
+    def _wanted(self):
+        return self.book.entries if self.book else ()
+
+    def load_names(self):
+        path = config.list_path(self.cfg)
+        self.book = NameBook(path, config.list_path(self.cfg, "priority_list"), self._memory_file)
+        return len(self.book)
+
+    async def start(self):
+        while self._run and not self._run.done():
+            if self.running:
+                return True
+            await asyncio.wait([self._run])     # the last run is still finishing a claim
+        if not self.load_names():
+            self.log(f"no names to watch in {self.cfg.get('selected_list') or 'the selected list'}", "err")
+            return False
+        now, ceiling = asyncio.get_running_loop().time(), int(self.cfg["concurrency"])
+        self._connect()
+        self.speed = Speed(ceiling, now, self._seconds, self.cfg["max_per_second"])
+        # Connections that can't be opened never reach Meta, so there is no need to back off much.
+        self.dial = Speed(ceiling, now, self.lines.connect_seconds, cut=0.85)
+        self._starved_at, self._mode = -1e9, OPEN
+        self.running, self.paused = True, False
+        self._in_flight = self._dialing = 0
+        self._picks.clear()
+        self._run = self._spawn(self._main(), set())
+        hot = self.book.hot_count
+        self.log(f"watching {len(self.book)} names" + (f", {hot} of them extra closely" if hot else ""))
+        self._emit("state")
+        return True
+
+    def _connect(self):
+        self._seconds, connect = float(self.cfg["timeout_total"]), float(self.cfg["timeout_connect"])
+        self.lines = Lines(meta.HORIZON, meta.CHECK_HEADERS, self._tls, connect)
+        self._proxies, self._turn, self._session = config.proxies(self.cfg), 0, None
+        if self._proxies:
+            self._session = aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(limit=0, ttl_dns_cache=600, keepalive_timeout=75, ssl=self._tls),
+                headers=meta.CHECK_HEADERS, timeout=aiohttp.ClientTimeout(total=connect + self._seconds, connect=connect))
+
+    async def _disconnect(self):
+        self.lines.close()
+        if self._session:
+            await self._session.close()
+
+    async def _main(self):
+        clock = asyncio.ensure_future(self._keep_going(self._clock))
+        try:
+            await self._keep_going(self._pump)
+            while self.running and (self._in_flight or self._handling):
+                await asyncio.sleep(0.05)
+        finally:
+            self.running = False
+            clock.cancel()
+            for task in list(self._checks):
+                task.cancel()
+            await asyncio.gather(clock, *self._checks, return_exceptions=True)
+            self._save_memory()
+            if self._decisions:     # a claim may be going through right now, so let it finish and be reported
+                _, late = await asyncio.wait(self._decisions, timeout=5)
+                for task in late:
+                    task.cancel()
+                await asyncio.gather(*late, return_exceptions=True)
+            await self._disconnect()
+            self._save_memory()
+            self.log("stopped")
+            self._emit("state")
+
+    async def _keep_going(self, work):
+        """A problem nobody thought of must not end a run that should last for months."""
+        while True:
+            try:
+                return await work()
+            except Exception as e:
+                self._tell(work.__name__, f"unexpected problem, carrying on: {e!r}")
+                await asyncio.sleep(CARRY_ON_AFTER)
+
+    async def stop(self):
+        if self._run and not self._run.done():
+            if self.running:
+                self.running = False
+                self._run.cancel()
+            await asyncio.wait([self._run])
+
+    async def close(self):
+        await self.stop()
+        if self.claimer:
+            await self.claimer.close()
+        if self.discord:
+            await self.discord.close()
+
+    def pause(self, on=True):
+        self.paused = on
+        self._emit("state")
+
+    def _spawn(self, coro, group):
+        def finished(task):
+            group.discard(task)
+            if not task.cancelled() and task.exception():
+                self.log(f"unexpected problem: {task.exception()!r}", "err")
+        task = asyncio.ensure_future(coro)
+        group.add(task)
+        task.add_done_callback(finished)
+        return task
+
+    def _save_memory(self):
+        try:
+            self.book.save()
+        except OSError as e:
+            self.log(f"could not save memory: {e}", "warn")
+
+    async def _clock(self):
+        loop, seconds = asyncio.get_running_loop(), 0
+        while True:
+            await asyncio.sleep(1)
+            seconds += 1
+            self.speed.tick(loop.time())
+            self.dial.tick(loop.time())
+            if self.paused or self.speed.mode == BLOCKED:
+                self._picks.clear()
+            else:
+                self._picks.append(self.book.picked)
+            self._watch_mode()
+            if seconds % 15 == 0:
+                if self.book.reload():
+                    self.log(f"list changed, now watching {len(self.book)} names")
+                self._save_memory()
+            if seconds % 300 == 0:
+                self.book.arrange()
+
+    def _watch_mode(self):
+        before, self._mode = self._mode, self.speed.mode
+        if self._mode == OPEN and asyncio.get_running_loop().time() - self._starved_at < 3:
+            self._mode = LIMITED
+        if self._mode == before:
+            return
+        if self._mode == LIMITED and before == OPEN:
+            if self.speed.mode == LIMITED:
+                self.log(f"Meta stopped answering, slowing down to about {self.speed.good:.0f} checks/s", "warn")
+            else:
+                self.log(f"this network allows only about {self.dial.good:.0f} new connections/s, checks are slower", "warn")
+        elif self._mode == OPEN:
+            self.log("back to full speed")
+        self._emit("state")
+
+    # ---- checking
+
+    async def _pump(self):
+        loop, speed = asyncio.get_running_loop(), self.speed
+        while self.running:
+            if self.paused:
+                await asyncio.sleep(0.1)
+                continue
+            now = loop.time()
+            wait = speed.wait(now, self._in_flight)
+            if wait is None:
+                self._slot.clear()
+                await self._slot.wait()
+                continue
+            if wait > 0:
+                await asyncio.sleep(min(wait, 0.5))
+                continue
+            if speed.mode == BLOCKED:
+                await self._try_unblock()
+                continue
+            if not self.cfg.get("loop_mode", True) and self.book.passes:
+                return
+            line = None
+            if not self._proxies:
+                line = self.lines.take()
+                wait = 0.0 if line else self.dial.wait(now, self._dialing)
+                if wait != 0.0:     # no free line and no new one allowed yet
+                    if self.dial.mode == LIMITED:
+                        self._starved_at = now
+                    self._slot.clear()
+                    await wait_until(self._slot, min(wait or 0.5, 0.5))
+                    continue
+            entry = self.book.next(now)
+            if entry is None:
+                if line:
+                    self.lines.give_back(line)
+                await asyncio.sleep(0.05)
+                continue
+            speed.started(now)
+            entry.busy = True
+            self._in_flight += 1
+            if not line:
+                self._dialing += 1
+            self._spawn(self._check(entry, line), self._checks)
+
+    async def _head(self, path, name, line=None):
+        if self._proxies:
+            self._turn += 1
+            async with self._session.head(meta.HORIZON + path.decode(), allow_redirects=False,
+                                          proxy=self._proxies[self._turn % len(self._proxies)]) as r:
+                code, where = r.status, r.headers.get("Location", "")
+        else:
+            code, where = await self._ask(path, line)
+        status = meta.parse_status(code, where, name)
+        if status == meta.UNKNOWN:
+            self._tell("reply", f"Meta sent a reply I don't recognise: HTTP {code} {where[:120]}")
+        return status
+
+    async def _ask(self, path, line):
+        if line:
+            try:
+                return await self.lines.ask(line, path, self._seconds)
+            except ConnectionError:     # it was closed while it was waiting for work
+                pass
+        return await self.lines.ask(await self._new_line(), path, self._seconds)
+
+    async def _new_line(self):
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        self.dial.started(start)
+        try:
+            line = await self.lines.dial()
+        except (asyncio.TimeoutError, OSError) as e:
+            self.dial.lost()
+            if not isinstance(e, asyncio.TimeoutError):
+                self._tell("connect", f"can't connect to Meta: {e}")
+                await asyncio.sleep(0.25)
+            raise NoLine from e
+        self.dial.ok(loop.time() - start)
+        return line
+
+    def _tell(self, topic, text):
+        """Warnings that could repeat many times a second are shown once a minute."""
+        now = time.monotonic()
+        if now - self._told_at.get(topic, -1e9) > 60:
+            self._told_at[topic] = now
+            self.log(text, "warn")
+
+    async def _check(self, entry, line):
+        loop = asyncio.get_running_loop()
+        start, name = loop.time(), self.book.spelling(entry)
+        try:
+            status = await self._head(entry.path if name == entry.name else meta.profile_path(name).encode(), name, line)
+            took = loop.time() - start
+            self.checks += 1
+            if status in (meta.TAKEN, meta.FREE):
+                self.speed.ok(took)
+                self.latencies.append(took)
+                if name == entry.name:
+                    self._judge(entry, status == meta.TAKEN, loop.time())
+                elif status == meta.TAKEN:
+                    self.book.try_soon(entry)
+            elif status == meta.RATE:
+                self._blocked("Meta says too many requests")
+            else:
+                self.speed.lost()
+        except NoLine:
+            self.checks += 1
+            self.lost += 1
+        except asyncio.TimeoutError:
+            self.checks += 1
+            self.lost += 1
+            self.speed.lost()
+        except (aiohttp.ClientError, OSError):
+            self.lost += 1
+            self.speed.lost()
+            await asyncio.sleep(0.25)
+        finally:
+            entry.busy = False
+            self._in_flight -= 1
+            if not line:
+                self._dialing -= 1
+            self._slot.set()
+
+    def _judge(self, entry, taken, now):
+        if taken:
+            if entry.state == meta.FREE or entry.key in self.book.dead:
+                self.book.revive(entry.key)
+                self.book.moved(entry.key)
+                self._announced.pop(entry.key, None)
+            self.claimer.seen_taken(entry.key)
+            entry.state, entry.seen_taken = meta.TAKEN, now
+            self._recent.append(now)
+            self._taken.append(entry)
+            return
+        if self.speed.mode == BLOCKED or entry.key in self._handling or not self.book.due(entry.key):
+            return
+        if entry.key in self.claimer.own_names():
+            return
+        while self._fires and now - self._fires[0] > 60:
+            self._fires.popleft()
+        trusted = (len(self._recent) == 5 and now - self._recent[0] < 3 and now - self._last_free > 1
+                   and len(self._fires) < UNCONFIRMED_PER_MINUTE)
+        if trusted:
+            self._fires.append(now)
+        self._last_free = now
+        self._recent.clear()
+        self._handling.add(entry.key)
+        self._spawn(self._handle(entry, trusted, entry.state == meta.TAKEN, time.perf_counter()), self._decisions)
+
+    # ---- deciding whether 'free' is real
+
+    async def _probe(self, name):
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        self.speed.started(start)
+        self.checks += 1
+        try:
+            status = await self._head(meta.profile_path(name).encode(), name, self.lines.take())
+        except asyncio.TimeoutError:
+            self.speed.lost()
+            self.lost += 1
+            return None
+        except (aiohttp.ClientError, OSError, NoLine):
+            return None
+        self.speed.ok(loop.time() - start)
+        return status
+
+    def _controls(self, skip=None):
+        names = [e.name for e in dict.fromkeys(reversed(self._taken)) if e is not skip and e.state == meta.TAKEN]
+        names += [a.name for a in self.claimer.accounts if a.name and a.login_ok]
+        if len(names) < 2:
+            others = [e.name for e in self.book.entries.values() if e is not skip and e.key not in self.book.dead]
+            names += random.sample(others, min(2, len(others)))
+        return list(dict.fromkeys(names))[:2]
+
+    async def _is_real(self, entry):
+        """Meta sometimes bounces every name. Two names that should be taken tell us if that's happening."""
+        again, *controls = await asyncio.gather(self._probe(entry.name),
+                                                *(self._probe(name) for name in self._controls(entry)))
+        if controls and all(c == meta.FREE for c in controls):
+            self._blocked("Meta is answering 'free' for every name")
+            return False
+        return again == meta.FREE and (meta.TAKEN in controls or not controls)
+
+    def _blocked(self, why):
+        if self.speed.mode == BLOCKED:
+            return
+        self.blocks += 1
+        pause = self.speed.block(asyncio.get_running_loop().time())
+        self.log(f"{why}. Pausing checks for {pause:.0f}s", "warn")
+        self._emit("state")
+
+    async def _try_unblock(self):
+        now = asyncio.get_running_loop().time()
+        answers = await asyncio.gather(*(self._probe(name) for name in self._controls()))
+        if meta.TAKEN in answers:
+            self.speed.unblock(now)
+            self.log("Meta is answering normally again")
+        else:
+            pause = self.speed.block(now)
+            self.log(f"still blocked, trying again in {pause:.0f}s", "warn")
+            if self.speed.blocks == 4:
+                self.discord.problem("Checks are blocked", "Meta has been blocking this connection for a few minutes. "
+                                                           "Checks are paused and will resume by themselves.")
+        self._emit("state")
+
+    async def _find_case(self, entry):
+        """Profile links are case-sensitive, so a name also looks free when its owner only changed the capitals."""
+        variants = meta.case_variants(entry.name)
+        for i in range(0, len(variants), 8):
+            group = variants[i:i + 8]
+            answers = await asyncio.gather(*(self._probe(v) for v in group))
+            for variant, answer in zip(group, answers):
+                if answer == meta.TAKEN:
+                    return variant
+        return None
+
+    async def _handle(self, entry, trusted, moved, seen_at):
+        try:
+            await self._decide(entry, trusted, moved, seen_at)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, DamagedFile) as e:
+            self.log(f"{entry.name}: {type(e).__name__}: {e}", "err")
+        finally:
+            self._handling.discard(entry.key)
+
+    async def _decide(self, entry, trusted, moved, seen_at):
+        name, sniping = entry.name, bool(self.cfg.get("snipe_mode"))
+        if not (trusted and sniping) and not await self._is_real(entry):
+            return
+        why, dead = "", entry.key in self.book.dead
+        known = sniping and entry.key in self.claimer.left
+        if sniping and dead and not self.book.just_freed(entry.key):
+            status = await self.claimer.validate(name)
+            if status and status not in CLAIMABLE:
+                return await self._not_claimable(entry, moved, WHY_NOT.get(status, status))
+        if sniping:
+            result = await self.claimer.claim(name, seen_at, None if moved else 0, gentle=dead, patience=5.0 if moved else 60.0)
+            if result.kind == meta.WON:
+                return self._won(entry, result)
+            if trusted and not await self._is_real(entry):
+                return
+            why = result.detail
+            if result.kind == meta.REJECTED:
+                return await self._not_claimable(entry, moved, why)
+        variant = await self._find_case(entry)
+        if variant:
+            return self._rename(entry, variant)
+        status = await self.claimer.validate(name)
+        if status and status not in CLAIMABLE:
+            return await self._not_claimable(entry, moved, WHY_NOT.get(status, status), searched=True)
+        if sniping and not known:
+            self.claimer.skip(entry.key)
+        self._set_aside(entry, moved)
+        if not known:       # nothing new if we gave it up ourselves
+            self._announce(entry, why)
+
+    def _set_aside(self, entry, moved):
+        entry.state = meta.FREE
+        if moved:
+            self.book.moved(entry.key)
+        self.book.bury(entry.key, moved and entry.key not in self.claimer.left)
+
+    async def _not_claimable(self, entry, moved, why, searched=False):
+        if not searched and not self.book.just_freed(entry.key):
+            variant = await self._find_case(entry)
+            if variant:
+                return self._rename(entry, variant)
+        first = entry.key not in self.book.dead
+        self._set_aside(entry, moved)
+        if first:
+            self.log(f"{entry.name} looks free but Meta won't hand it out ({why}). I'll keep retrying it quietly")
+
+    def _rename(self, entry, variant):
+        old = entry.name
+        self.book.rename(entry, variant)
+        entry.state = meta.TAKEN
+        self.renamed += 1
+        self.log(f"{old} is now written {variant}, list updated")
+        self.discord.renamed(old, variant)
+        self._emit("renamed", old=old, new=variant)
+
+    def _won(self, entry, result):
+        self.claimed += 1
+        self.book.revive(entry.key)
+        entry.state = meta.TAKEN
+        self.log(self._report_win(entry.name, result), "available")
+
+    def _report_win(self, name, result):
+        self.discord.claimed(name, result.account.label, result.verified, result.gave_up)
+        self._emit("claimed", name=name, account=result.account.label)
+        text = f"CLAIMED {name} on {result.account.label}"
+        if result.gave_up:
+            text += f", which gave up {result.gave_up} for it"
+        return text + ("" if result.verified else " (profile page didn't load, so please double-check)")
+
+    def _announce(self, entry, why):
+        last = self._announced.get(entry.key, -1e9)
+        if time.monotonic() - last < ANNOUNCE_AGAIN:
+            return
+        self._announced[entry.key] = time.monotonic()
+        self.found += 1
+        self.log(f"AVAILABLE {entry.name}" + (f" - not claimed: {why}" if why else ""), "available")
+        self.discord.available(entry.name, why)
+        self._emit("found", name=entry.name)
+
+    # ---- things a person asks for
+
+    async def quick_check(self, name):
+        status = await self.claimer.validate(name)
+        if status is None:
+            return "can't check: no account is logged in", False
+        if status not in CLAIMABLE:
+            return f"{name}: {WHY_NOT.get(status, status)}", False
+        if not self.cfg.get("snipe_mode"):
+            return f"{name} is AVAILABLE", True
+        return await self.claim_now(name), True
+
+    async def claim_now(self, name, seconds=0.0, interval=0.1):
+        rounds = int(seconds / interval) if seconds else None
+        result = await self.claimer.claim(name, None, rounds, interval if seconds else None, by_hand=True)
+        if result.kind != meta.WON:
+            return f"{name}: not claimed ({result.detail})"
+        self.claimed += 1
+        return self._report_win(name, result)
+
+    async def self_test(self):
+        """Tries everything once without claiming or posting anything. Yields (ok, text) lines."""
+        await self.open()
+        try:
+            names = [e.name for e in self.book.entries.values()]
+            yield bool(names), f"{len(names)} names in {self.cfg['selected_list']}, {self.book.hot_count} active ones"
+            for acc in self.claimer.accounts:
+                why = self.claimer.blocker(acc)
+                if acc.login_ok:
+                    why = f"logged in, but {why}, so it won't be used to claim" if why else "logged in and ready to claim"
+                yield acc.login_ok is True, f"{acc.label}: {why}"
+            if not self.claimer.accounts:
+                yield True, "no accounts added, so names can be spotted but not claimed"
+            async for line in self._test_checks(names):
+                yield line
+            if any(a.tokens for a in self.claimer.accounts):
+                status = await self.claimer.validate("zq" + secrets.token_hex(5))
+                yield status in CLAIMABLE, f"Meta's own name check answers {status or 'nothing'}"
+            if self.cfg.get("webhook_enabled"):
+                yield await self.discord.exists(), "Discord webhook"
+        finally:
+            await self.close()
+
+    async def _test_checks(self, names):
+        self._connect()
+        self._seconds = self.lines.connect_seconds = 5.0
+        self.dial = Speed(8, asyncio.get_running_loop().time())
+        try:
+            tests = [(n, meta.TAKEN) for n in random.sample(names, min(10, len(names)))]
+            tests.append(("zq" + secrets.token_hex(5), meta.FREE))
+            right, took = 0, []
+            for name, expected in tests:
+                start = time.perf_counter()
+                try:
+                    right += await self._head(meta.profile_path(name).encode(), name, self.lines.take()) == expected
+                    took.append((time.perf_counter() - start) * 1000)
+                except (aiohttp.ClientError, asyncio.TimeoutError, OSError, NoLine):
+                    pass
+            text = f"{right} of {len(tests)} test checks gave the expected answer"
+            yield right >= 0.7 * len(tests), text + (f", {sorted(took)[len(took) // 2]:.0f}ms each" if took else "")
+            if took and not self._proxies:
+                closed = self.lines.opened - 1
+                yield True, (f"Meta closed {closed} of {len(tests)} connections, so runs on GitHub can still slow down"
+                             if closed else "Meta keeps connections open, so runs on GitHub should no longer slow down")
+        finally:
+            await self._disconnect()
+
+    # ---- numbers for the screen and the reports
+
+    def snapshot(self):
+        lat = sorted(self.latencies)
+        book, per_second = self.book, self.speed.per_second() if self.speed and self.running else 0.0
+        shots = sorted(self.claimer.first_shot_ms) if self.claimer else []
+        return {
+            "running": self.running, "paused": self.paused,
+            "mode": BLOCKED if self.speed and self.speed.mode == BLOCKED else self._mode,
+            "lines": len(self.lines) if self.lines else 0, "opened": self.lines.opened if self.lines else 0,
+            "per_second": per_second,
+            "pass_seconds": self._pass_seconds() if self.running else None,
+            "hot_seconds": book.hot_seconds(per_second) if book else None,
+            "names": len(book) if book else 0, "hot": book.hot_count if book else 0,
+            "dead": len(book.dead) if book else 0, "passes": book.passes if book else 0,
+            "checks": self.checks, "lost": self.lost, "blocks": self.blocks,
+            "found": self.found, "claimed": self.claimed, "renamed": self.renamed,
+            "p50": lat[len(lat) // 2] * 1000 if lat else None,
+            "p95": lat[int(len(lat) * 0.95)] * 1000 if lat else None,
+            "shots": self.claimer.shots if self.claimer else 0,
+            "cooldowns": self.claimer.cooldowns if self.claimer else 0,
+            "false_wins": self.claimer.false_wins if self.claimer else 0,
+            "react_ms": shots[len(shots) // 2] if shots else None,
+            "accounts": [{"id": a.id, "number": a.number, "name": a.name, "status": self.claimer.status(a),
+                          "enabled": a.enabled}
+                         for a in self.claimer.accounts] if self.claimer else [],
+        }
+
+    def _pass_seconds(self):
+        done = self._picks[-1] - self._picks[0] if len(self._picks) > 2 else 0
+        return len(self.book) * (len(self._picks) - 1) / done if done else None
