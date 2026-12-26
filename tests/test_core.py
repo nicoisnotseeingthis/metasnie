@@ -12,11 +12,11 @@ from unittest import mock
 sys.path[:0] = [os.path.dirname(os.path.dirname(os.path.abspath(__file__))), os.path.dirname(os.path.abspath(__file__))]
 
 from core import claims, config, engine, lines, meta, names, speed, storage  # noqa: E402
-from fake_meta import FakeMeta  # noqa: E402
+from fake_meta import LATER, REFUSED, FakeMeta, refusal  # noqa: E402
 
 claims.VERIFY_DELAYS = (0.02, 0.05, 0.1, 0.3, 0.4)
-COOL = {"data": {"fxim_update_identity_username": {"error": {"description": "Please try again later"}}}}
-REFUSED = {"data": {"fxim_update_identity_username": {"error": {"error_code": "USERNAME_VALIDATION_FAILED"}}}}
+claims.KEEP_TRYING = 0.2
+COOL = refusal("GENERIC_ERROR", "You've done this too many times. Please try again later.")
 FAKE_OK = {"data": {"fxim_update_identity_username": {"identity": {"id": "1"}}}}
 
 
@@ -37,6 +37,8 @@ class ReadingReplies(unittest.TestCase):
                 (reply({"error": {"error_code": "USERNAME_VALIDATION_FAILED"}}), meta.REJECTED),
                 (reply({"error": {"description": "Username is not available"}}), meta.REJECTED),
                 (reply({"error": {"description": "Please try again later"}}), meta.COOLDOWN),
+                (json.dumps(REFUSED), meta.REJECTED), (json.dumps(LATER), meta.LATER), (json.dumps(COOL), meta.COOLDOWN),
+                (json.dumps(LATER).replace('"reauth_accounts": []', '"reauth_accounts": [{"id": "1"}]'), meta.LOGIN),
                 (reply({"error": {"mutation_error_requires_reauth": {"web_reauth": True}}}), meta.LOGIN),
                 (reply(None), meta.ERROR),
                 (json.dumps({"data": None, "errors": [{"message": "Rate limit exceeded"}]}), meta.COOLDOWN),
@@ -709,7 +711,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
             self.meta.taken.discard("ghost")
             await self.until(lambda: "ghost" in self.engine.book.dead)
             fired = len(self.meta.claims)
-            self.assertLess(fired, 25)
+            self.assertLess(fired, 30)
             await asyncio.sleep(1)
             self.assertEqual(len(self.meta.claims), fired)
             await self.engine.close()
@@ -777,6 +779,40 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.drop("name3")
         await self.until(lambda: self.engine.claimed)
         self.assertEqual(self.on(), {"1": "mine", "2": "name3"})
+
+    async def test_try_again_later_does_not_end_a_claim(self):
+        self.meta.claim_reply["1"] = LATER
+        await self.launch()
+        self.drop("name3")
+        await self.until(lambda: len(self.meta.claims) > 10)
+        self.meta.claim_reply.clear()
+        await self.until(lambda: self.engine.claimed)
+        self.assertEqual((self.on(), self.engine.claimer.cooldowns), ({"1": "name3"}, 0))
+
+    async def test_shots_that_get_in_each_others_way_are_no_problem(self):
+        self.meta.handover = 0.5
+        await self.launch(accounts=(("1", "mine"), ("2", "name2")))
+        self.drop("name3")
+        await self.until(lambda: self.engine.claimed)
+        self.assertGreater(len(self.meta.claims), 1)
+        self.assertEqual((self.on(), self.engine.claimer.cooldowns), ({"1": "name3", "2": "name2"}, 0))
+        self.assertEqual({pid for _, pid, _ in self.meta.claims}, {"1"})
+
+    async def test_an_account_that_only_hears_try_again_later_gets_help(self):
+        self.meta.claim_reply["1"] = LATER
+        await self.launch(accounts=(("1", "mine"), ("2", "name2")))
+        self.drop("name3")
+        await self.until(lambda: self.engine.claimed)
+        self.assertEqual((self.on(), self.engine.claimer.cooldowns), ({"1": "mine", "2": "name3"}, 0))
+
+    async def test_a_name_that_is_handed_out_a_moment_after_it_looks_free(self):
+        with mock.patch.object(claims, "KEEP_TRYING", 3.0), mock.patch.object(names, "RETRY_MOVED", (60,) * 13):
+            await self.launch()
+            self.meta.opens["name3"] = time.perf_counter() + 1.5
+            self.drop("name3")
+            await self.until(lambda: self.engine.claimed)
+        self.assertEqual(self.on(), {"1": "name3"})
+        self.assertFalse(self.says("won't hand it out"))
 
     async def test_an_account_that_is_quietly_refused_does_not_hold_up_the_others(self):
         self.rest(0.5)

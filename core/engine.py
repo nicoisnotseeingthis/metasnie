@@ -471,7 +471,7 @@ class Engine:
             if trusted and not await self._is_real(entry):
                 return
             why = result.detail
-            if result.kind == meta.REJECTED:
+            if result.kind in (meta.REJECTED, meta.LATER):
                 return await self._not_claimable(entry, moved, why)
         variant = await self._find_case(entry)
         if variant:
