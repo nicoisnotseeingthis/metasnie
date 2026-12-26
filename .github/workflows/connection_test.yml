@@ -1,4 +1,4 @@
-# Temporary. Checks 120 names once to see where the time of a check goes. Uses no accounts, secrets or Discord.
+# Temporary. Checks 133 names once to see where the time of a check goes. Uses no accounts, secrets or Discord.
 name: connection test
 
 on:
@@ -25,7 +25,7 @@ jobs:
       - name: Where the time of a check goes
         run: |
           python - <<'PY'
-          import asyncio, os, random, re, socket, statistics as st, time
+          import asyncio, os, random, re, statistics as st, time
           import aiohappyeyeballs, uvloop
           from core import engine, lines, meta
 
@@ -50,7 +50,7 @@ jobs:
 
 
           async def measure(kind, names, out):
-              loop, pool = asyncio.get_running_loop(), Pool(HOST, meta.CHECK_HEADERS, engine.tls_context() if HOST.startswith("https") else None, 5)
+              pool = Pool(HOST, meta.CHECK_HEADERS, engine.tls_context() if HOST.startswith("https") else None, 5)
               heads, keep = [], pool._keep_cookies
               pool._keep_cookies = lambda head: (heads.append(head), keep(head))
               line = None
@@ -59,8 +59,6 @@ jobs:
                   if line is None:
                       line = await pool.dial()
                       dialed = (time.perf_counter() - start) * 1000
-                  if kind == "at once":
-                      loop.call_soon(loop.call_soon, lambda s=line.sock: s.setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 1))
                   line.parts, asked = 0, time.perf_counter()
                   try:
                       code, _ = await pool.ask(line, meta.profile_path(name).encode(), 5)
@@ -70,27 +68,29 @@ jobs:
                       continue
                   took, q = (time.perf_counter() - asked) * 1000, QUALITY.search(heads[-1])
                   q = q[1].decode() if q else ""
-                  at_meta, rtt = (float(m[1]) if (m := re.search(k + r"=(\d+)", q)) else 0.0 for k in ("uplat", "rtt"))
-                  out.append(dict(kind=kind, i=i, dialed=dialed, took=took, meta=at_meta, rtt=rtt, parts=line.parts, size=len(heads[-1]), code=code, at=line.at, q=q))
-                  if kind == "new each time":
+                  at_meta, queued = (float(m[1]) if (m := re.search(k + r"=(\d+)", q)) else 0.0 for k in ("uplat", "ullat"))
+                  out.append(dict(kind=kind, i=i, dialed=dialed, took=took, meta=at_meta, queued=queued, parts=line.parts, size=len(heads[-1]), code=code, at=line.at, q=q))
+                  if kind is None:
                       pool.take(), pool.drop(line)
-                  line = None if kind == "new each time" else pool.take()
+                      line = None
+                  else:
+                      await asyncio.sleep(kind)
+                      line = pool.take()
               pool.close()
 
 
           async def main():
               names = [n.strip() for n in open("lists/text_content.txt", encoding="utf-8", errors="replace") if n.strip()]
-              names, out = random.sample(names, 120), []
-              kinds = ("new each time", "kept open", "at once")
-              await asyncio.gather(*(measure(k, names[i::3], out) for i, k in enumerate(kinds)))
+              names, out = random.sample(names, 133), []
+              kinds = (None, 0, 0.05, 0.1, 0.15, 0.25, 0.4)
+              await asyncio.gather(*(measure(k, names[i::7], out) for i, k in enumerate(kinds)))
               for k in kinds:
-                  rows = [r for r in out if r["kind"] == k and r["i"] > 4]
+                  rows = [r for r in out if r["kind"] == k and r["i"] > 1]
+                  slow = sorted(r["dialed"] + r["took"] for r in rows)[int(len(rows) * 0.85)]
                   mid = lambda f: st.median(f(r) for r in rows)
-                  print(f"{k:<14} {len(rows)} checks | whole check {mid(lambda r: r['dialed'] + r['took']):.0f}ms | connecting {mid(lambda r: r['dialed']):.0f}ms | "
-                        f"answer {mid(lambda r: r['took']):.0f}ms | at Meta {mid(lambda r: r['meta']):.0f}ms | on the way {mid(lambda r: r['took'] - r['meta']):.0f}ms | "
-                        f"round trip {mid(lambda r: r['rtt']):.0f}ms | parts {mid(lambda r: r['parts']):.0f} | {mid(lambda r: r['size']):.0f} bytes | {len({r['at'] for r in rows})} address(es)")
-              for r in out[:4] + out[-2:]:
-                  print("example:", r["kind"], r["code"], f"{r['took']:.0f}ms", r["q"])
+                  name = "new each time" if k is None else f"rested {k * 1000:.0f}ms"
+                  print(f"{name:<14} {len(rows)} checks | whole check {mid(lambda r: r['dialed'] + r['took']):.0f}ms, slow ones {slow:.0f}ms | connecting {mid(lambda r: r['dialed']):.0f}ms | "
+                        f"at Meta {mid(lambda r: r['meta']):.0f}ms | of that waiting {mid(lambda r: r['queued']):.0f}ms (most {max(r['queued'] for r in rows):.0f}ms)")
 
           uvloop.install()
           asyncio.run(main())
