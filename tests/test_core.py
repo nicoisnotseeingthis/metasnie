@@ -1,0 +1,722 @@
+import asyncio
+import heapq
+import json
+import os
+import socket
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+sys.path[:0] = [os.path.dirname(os.path.dirname(os.path.abspath(__file__))), os.path.dirname(os.path.abspath(__file__))]
+
+from core import claims, config, engine, lines, meta, names, speed, storage  # noqa: E402
+from fake_meta import FakeMeta  # noqa: E402
+
+claims.VERIFY_DELAYS, claims.VERIFY_LONGER = (0.02, 0.05, 0.1), (0.3, 0.4)
+COOL = {"data": {"fxim_update_identity_username": {"error": {"description": "Please try again later"}}}}
+
+
+class ReadingReplies(unittest.TestCase):
+    def test_check_replies(self):
+        home = meta.HORIZON + "/"
+        for code, where, expected in ((302, home, meta.FREE), (302, "https://x/login/?next=/profile/Cool/", meta.TAKEN),
+                                      (302, "https://x/somewhere", meta.UNKNOWN), (404, "", meta.FREE),
+                                      (200, "", meta.TAKEN), (429, "", meta.RATE), (500, "", meta.UNKNOWN)):
+            self.assertEqual(meta.parse_status(code, where, "Cool"), expected, (code, where))
+
+    def test_only_a_clear_yes_counts_as_a_claim(self):
+        def reply(result):
+            return json.dumps({"data": {"fxim_update_identity_username": result}})
+        for text, expected in (
+                (reply({"error": None, "identity": {"id": "1"}}), meta.WON),
+                ("for (;;);" + reply({"identity": {"id": "1"}}), meta.WON),
+                (reply({"error": {"error_code": "USERNAME_VALIDATION_FAILED"}}), meta.REJECTED),
+                (reply({"error": {"description": "Username is not available"}}), meta.REJECTED),
+                (reply({"error": {"description": "Please try again later"}}), meta.COOLDOWN),
+                (reply({"error": {"mutation_error_requires_reauth": {"web_reauth": True}}}), meta.LOGIN),
+                (reply(None), meta.ERROR),
+                (json.dumps({"data": None, "errors": [{"message": "Rate limit exceeded"}]}), meta.COOLDOWN),
+                (json.dumps({"error": 1357001, "errorSummary": "Not logged in"}), meta.LOGIN),
+                ("{}", meta.ERROR), ("[]", meta.ERROR), ("<html>oops</html>", meta.ERROR), ("", meta.ERROR)):
+            self.assertEqual(meta.read_claim(200, text)[0], expected, text)
+        self.assertEqual(meta.read_claim(429, "")[0], meta.COOLDOWN)
+
+    def test_capitalisations(self):
+        found = meta.case_variants("abc")
+        self.assertEqual(len(found), 7)
+        self.assertNotIn("abc", found)
+        self.assertIn("LongerNAME".lower().capitalize(), meta.case_variants("LongerNAME"))
+
+
+class Files(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = os.path.join(self.dir.name, "creds.json")
+
+    def test_damaged_creds_are_never_overwritten(self):
+        with open(self.path, "w") as f:
+            f.write('[{"PROFILE_ID": "1", "fs": "abc"')
+        store = storage.Accounts(self.path)
+        for action in (store.load, lambda: store.add("2", "x"), lambda: store.update("1", locked=True)):
+            self.assertRaises(storage.DamagedFile, action)
+        with open(self.path) as f:
+            self.assertEqual(f.read(), '[{"PROFILE_ID": "1", "fs": "abc"')
+
+    def test_old_creds_format_still_loads(self):
+        with open(self.path, "w") as f:
+            json.dump([{"PROFILE_ID": 123, "fs": " tok ", "username": "me"}, {"fs": "no id"}], f)
+        store = storage.Accounts(self.path)
+        store.update("123", locked=True)
+        self.assertEqual([(r["PROFILE_ID"], r["fs"], r["locked"], r["sniper_enabled"]) for r in store.load()],
+                         [("123", "tok", True, True)])
+        if os.name == "posix":
+            self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+
+    def test_webhook_is_kept_out_of_the_shared_config(self):
+        old = config.CONFIG, config.SECRETS
+        self.addCleanup(lambda: (setattr(config, "CONFIG", old[0]), setattr(config, "SECRETS", old[1])))
+        config.CONFIG, config.SECRETS = (os.path.join(self.dir.name, n) for n in ("checker_config.json", "secrets.json"))
+        config.save({**config.DEFAULTS, "webhook_url": "https://discord.example/abc"})
+        with open(config.CONFIG) as f:
+            self.assertNotIn("discord.example", f.read())
+        self.assertEqual(config.load({})["webhook_url"], "https://discord.example/abc")
+        self.assertEqual(config.load({"WEBHOOK_URL": "https://other.example/x"})["webhook_url"], "https://other.example/x")
+
+
+class Names(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.list = os.path.join(self.dir.name, "list.txt")
+        self.now = 1_000_000.0
+
+    def book(self, rows, priority=""):
+        with open(self.list, "w") as f:
+            f.write("\n".join(rows) + "\n")
+        fast = os.path.join(self.dir.name, "fast.txt")
+        with open(fast, "w") as f:
+            f.write(priority)
+        return names.NameBook(self.list, fast, os.path.join(self.dir.name, "memory.json"), lambda: self.now)
+
+    def picks(self, book, seconds, per_second=100):
+        out = []
+        for i in range(int(seconds * per_second)):
+            e = book.next(self.now + i / per_second)
+            if e:
+                out.append(e.name)
+        return out
+
+    def test_busy_names_are_checked_far_more_often(self):
+        book = self.book([f"n{i}" for i in range(1000)], "n7\n")
+        got = self.picks(book, 20)
+        self.assertGreaterEqual(got.count("n7"), 35)
+        self.assertGreater(len(set(got)), 990)
+
+    def test_a_name_that_moved_is_remembered_after_a_restart(self):
+        book = self.book(["a", "b", "c"])
+        book.moved("b")
+        book.save()
+        self.assertEqual(self.book(["a", "b", "c"]).hot_count, 1)
+        self.now += 15 * 86400
+        self.assertEqual(self.book(["a", "b", "c"]).hot_count, 0)
+
+    def test_dead_names_back_off_and_survive_a_restart(self):
+        book = self.book(["a", "b"])
+        waits = []
+        for _ in range(7):
+            book.bury("a")
+            waits.append(book.dead["a"]["next"] - self.now)
+        self.assertEqual(waits, [60, 300, 900, 3600, 10800, 21600, 21600])
+        book.save()
+        again = self.book(["a", "b"])
+        self.assertFalse(again.due("a"))
+        self.assertLessEqual(self.picks(again, 100, 10).count("a"), 3)
+        self.now += 21600
+        self.assertTrue(again.due("a"))
+
+    def test_list_edits_are_picked_up_and_renames_are_saved(self):
+        book = self.book(["# notes", "Cool", "cool", "", "other"])
+        self.assertEqual([e.name for e in book.entries.values()], ["Cool", "other"])
+        self.assertFalse(book.reload())
+        book.rename(book.entries["cool"], "COOL")
+        with open(self.list) as f:
+            self.assertEqual(f.read().split("\n"), ["# notes", "COOL", "cool", "", "other", ""])
+        self.assertFalse(book.reload())
+        with open(self.list, "a") as f:
+            f.write("fresh\n")
+        self.assertTrue(book.reload())
+        self.assertIn("fresh", book.entries)
+
+    def test_on_short_lists_busy_names_are_never_checked_less(self):
+        book = self.book(["a", "b", "c", "d"], "a\nb\n")
+        got = self.picks(book, 4)
+        self.assertGreater(book.passes, 50)
+        self.assertGreaterEqual(min(got.count("a"), got.count("b")), max(got.count("c"), got.count("d")))
+
+    def test_a_name_freed_but_refused_is_retried_quickly_at_first(self):
+        book = self.book([f"n{i}" for i in range(1000)])
+        book.bury("n5", was_moving=True)
+        self.assertNotIn("n5", self.picks(book, 0.04))
+        self.now += 2
+        self.assertEqual(self.picks(book, 0.01), ["n5"])
+        book.bury("n5")
+        self.assertEqual(book.dead["n5"]["next"] - self.now, 4)
+
+
+def drive(seconds, answers, ceiling=64, latency=0.13, timeout=1.5):
+    """Runs the speed control against a pretend server. answers(now) says whether a request gets a reply."""
+    s, now, events, n, sent = speed.Speed(ceiling, 0.0, timeout), 0.0, [(1.0, 0, "tick")], 0, []
+    in_flight = 0
+    while now < seconds:
+        wait = s.wait(now, in_flight)
+        if wait == 0.0 and s.mode != speed.BLOCKED:
+            s.started(now)
+            in_flight += 1
+            n += 1
+            good = answers(now)
+            sent.append((now, good))
+            heapq.heappush(events, (now + (latency if good else timeout), n, "ok" if good else "lost"))
+            continue
+        if wait is not None and now + wait < events[0][0]:
+            now += max(wait, 1e-4)
+            continue
+        now, _, what = heapq.heappop(events)
+        if what == "tick":
+            s.tick(now)
+            heapq.heappush(events, (now + 1.0, 0, "tick"))
+        else:
+            in_flight -= 1
+            s.ok(latency) if what == "ok" else s.lost()
+    return s, sent
+
+
+class SpeedControl(unittest.TestCase):
+    @staticmethod
+    def quota(size=4500, window=300):
+        used = {}
+
+        def answers(now):
+            used[now // window] = used.get(now // window, 0) + 1
+            return used[now // window] <= size
+        return answers
+
+    def test_full_speed_when_nothing_is_wrong(self):
+        s, sent = drive(20, lambda now: True)
+        self.assertEqual((s.mode, s.slots), (speed.OPEN, 64))
+        self.assertGreater(len(sent), 8000)
+
+    def test_never_more_in_flight_than_asked_for(self):
+        s, sent = drive(20, lambda now: True, ceiling=5)
+        self.assertLessEqual(len(sent), 20 / 0.13 * 5 + 5)
+
+    def test_settles_under_a_limit_instead_of_hammering(self):
+        s, sent = drive(3600, self.quota())
+        late = [good for t, good in sent if t > 600]
+        self.assertEqual(s.mode, speed.LIMITED)
+        self.assertLess(late.count(False) / len(late), 0.06)
+        self.assertGreater(late.count(True) / 3000, 12)
+
+    def test_a_short_hiccup_is_not_mistaken_for_a_limit(self):
+        s, sent = drive(40, lambda now: not 10 < now < 12)
+        self.assertEqual(s.mode, speed.OPEN)
+        self.assertGreater(sum(good for t, good in sent if t > 25), 5000)
+
+    def test_never_more_per_second_than_asked_for(self):
+        s, now, sent = speed.Speed(64, cap=100), 0.0, 0
+        while now < 10:
+            wait = s.wait(now, 0)
+            if wait:
+                now += wait
+                continue
+            s.started(now)
+            sent += 1
+        self.assertAlmostEqual(sent, 1000, delta=15)
+
+    def test_blocks_back_off(self):
+        s = speed.Speed(64)
+        self.assertEqual([s.block(0) for _ in range(6)], [15, 30, 60, 120, 240, 300])
+        s.unblock(1000)
+        self.assertEqual((s.mode, s.blocks), (speed.OPEN, 0))
+
+    def test_after_a_block_it_restarts_at_half_speed(self):
+        s = speed.Speed(64, cap=500)
+        for second in range(1, 11):
+            s._ok = 400
+            s.tick(second)
+        s.block(10)
+        s.block(25)
+        s.unblock(60)
+        self.assertEqual((s.mode, s.cap), (speed.OPEN, 200))
+        for second in range(400):
+            s._ok = 200
+            s.tick(60 + second)
+        self.assertEqual(s.cap, 500)
+
+
+class Connections(unittest.IsolatedAsyncioTestCase):
+    """The connection code against servers that behave in every way a real one might."""
+
+    REPLY = b"HTTP/1.1 302 Found\r\nLocation: https://x/profile/a/\r\n\r\n"
+    GOOD = (302, "https://x/profile/a/")
+
+    async def serve(self, talk):
+        """talk(reader, writer, n) handles the n-th connection."""
+        self.connections = 0
+
+        async def accept(reader, writer):
+            self.connections += 1
+            try:
+                await talk(reader, writer, self.connections)
+            except (asyncio.IncompleteReadError, ConnectionError):
+                pass
+            writer.close()
+        server = await asyncio.start_server(accept, "127.0.0.1", 0)
+        self.addCleanup(server.close)
+        self.url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        pool = lines.Lines(self.url, meta.CHECK_HEADERS, None, 1.0)
+        self.addCleanup(pool.close)
+        return pool
+
+    async def test_a_connection_is_used_again_unless_the_server_ends_it(self):
+        for reply, expected in ((self.REPLY, 1),
+                                (self.REPLY.replace(b"\r\n\r\n", b"\r\nconnection: Close\r\n\r\n"), 5),
+                                (self.REPLY.replace(b"1.1", b"1.0"), 5),
+                                (b"HTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\n" + self.REPLY, 1),
+                                (self.REPLY + b"a body that should not be here", 5)):
+            async def talk(reader, writer, n):
+                while await reader.readuntil(b"\r\n\r\n"):
+                    writer.write(reply)
+            pool = await self.serve(talk)
+            for _ in range(5):
+                line = pool.take() or await pool.dial()
+                self.assertEqual(await pool.ask(line, b"/profile/a/", 2), self.GOOD, reply)
+            self.assertEqual((self.connections, len(pool)), (expected, expected == 1), reply)
+
+    async def test_what_is_sent(self):
+        seen = []
+
+        async def talk(reader, writer, n):
+            seen.append(await reader.readuntil(b"\r\n\r\n"))
+            writer.write(self.REPLY)
+        pool = await self.serve(talk)
+        await pool.ask(await pool.dial(), meta.profile_path("na me").encode(), 2)
+        first, *fields = seen[0].decode().strip().split("\r\n")
+        self.assertEqual(first, "HEAD /profile/na%20me/ HTTP/1.1")
+        self.assertIn(f"Host: {self.url[7:]}", fields)
+        self.assertIn("Connection: keep-alive", fields)
+
+    async def test_cookies_are_sent_back(self):
+        given = [b"a=1; path=/; Secure", b"b=2=2; expires=Fri, 25-Dec-2099 10:00:00 GMT", b"", b"a=3; Max-Age=60",
+                 b"a=x; Max-Age=0", b"b=deleted; expires=Thu, 01-Jan-1970 00:00:01 GMT", b""]
+        seen = []
+
+        async def talk(reader, writer, n):
+            for cookie in given:
+                question = await reader.readuntil(b"\r\n\r\n")
+                seen.append(next((x[8:] for x in question.split(b"\r\n") if x.startswith(b"Cookie: ")), None))
+                extra = b"\r\nSet-Cookie: " + cookie if cookie else b""
+                writer.write(self.REPLY.replace(b"\r\n\r\n", extra + b"\r\n\r\n"))
+            await reader.read()
+        pool = await self.serve(talk)
+        line = await pool.dial()
+        for _ in given:
+            self.assertEqual(await pool.ask(line, b"/profile/a/", 2), self.GOOD)
+        self.assertEqual(seen, [None, b"a=1", b"a=1; b=2=2", b"a=1; b=2=2", b"b=2=2; a=3", b"b=2=2", None])
+
+    async def test_other_known_addresses_step_in(self):
+        async def talk(reader, writer, n):
+            while await reader.readuntil(b"\r\n\r\n"):
+                writer.write(self.REPLY)
+        pool = await self.serve(talk)
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            closed_port = unused.getsockname()[1]
+        good, bad = ((socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port)) for port in (pool.port, closed_port))
+        answers = [[good], [bad], socket.gaierror("no DNS"), [bad], [bad]]
+
+        async def getaddrinfo(*_, **__):
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        loop = asyncio.get_running_loop()
+        with mock.patch.object(loop, "getaddrinfo", getaddrinfo), mock.patch.object(lines, "LOOKUP_SECONDS", 0):
+            for known in ([good], [bad, good], [bad, good], [bad, good]):
+                self.assertEqual(await pool.ask(await pool.dial(), b"/profile/a/", 2), self.GOOD)
+                self.assertEqual(list(pool._known), known)
+            with mock.patch.object(lines, "REMEMBER_SECONDS", 0):
+                await pool.dial()
+            self.assertEqual(list(pool._known), [bad])
+        with self.assertRaises(OSError):
+            await pool.dial()
+
+    async def test_a_late_answer_is_never_taken_for_the_next_one(self):
+        async def talk(reader, writer, n):
+            await reader.readuntil(b"\r\n\r\n")
+            await asyncio.sleep(0.2 if n == 1 else 0)
+            writer.write(self.REPLY.replace(b"/a/", b"/late/") if n == 1 else self.REPLY)
+            await reader.read()
+        pool = await self.serve(talk)
+        with self.assertRaises(asyncio.TimeoutError):
+            await pool.ask(await pool.dial(), b"/profile/late/", 0.05)
+        self.assertIsNone(pool.take())
+        await asyncio.sleep(0.2)
+        self.assertEqual(await pool.ask(await pool.dial(), b"/profile/a/", 2), self.GOOD)
+        self.assertEqual(len(pool), 1)
+
+    async def test_nonsense_is_an_error_and_not_an_answer(self):
+        for reply in (b"SSH-2.0-hello\r\n\r\n", b"x" * 70000, b""):
+            async def talk(reader, writer, n):
+                await reader.readuntil(b"\r\n\r\n")
+                writer.write(reply)
+            pool = await self.serve(talk)
+            with self.assertRaises(ConnectionError):
+                await pool.ask(await pool.dial(), b"/profile/a/", 2)
+            self.assertEqual(len(pool), 0)
+
+    async def test_a_connection_that_was_closed_while_waiting_is_replaced(self):
+        async def talk(reader, writer, n):
+            while await reader.readuntil(b"\r\n\r\n"):
+                writer.write(self.REPLY)
+                if n == 1:
+                    return await reader.readuntil(b"\r\n\r\n")      # hangs up without answering the second question
+        await self.serve(talk)
+        meta.HORIZON = self.url
+        tool = engine.Engine(config.tidy(dict(config.DEFAULTS)), lambda *a, **k: None)
+        tool._connect()
+        self.addCleanup(lambda: tool.lines.close())
+        tool.dial = speed.Speed(8)
+        for _ in range(3):
+            self.assertEqual(await tool._ask(b"/profile/a/", tool.lines.take()), self.GOOD)
+        self.assertEqual(self.connections, 2)
+
+
+class Live(unittest.IsolatedAsyncioTestCase):
+    """The real engine against the fake Meta."""
+
+    async def asyncSetUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.meta = await FakeMeta().__aenter__()
+        self.addAsyncCleanup(self.meta.__aexit__)
+        self.meta.delay = 0.01
+        meta.HORIZON = meta.ACCOUNTS = self.meta.url
+        meta.API = self.meta.url + "/api/graphql/"
+        self.events, self.engine = [], None
+        self.store = storage.Accounts(os.path.join(self.dir.name, "creds.json"))
+        self.list = os.path.join(self.dir.name, "list.txt")
+
+    def says(self, text):
+        return [i["text"] for k, i in self.events if k == "log" and text in i["text"]]
+
+    def happened(self, kind):
+        return [i for k, i in self.events if k == kind]
+
+    async def until(self, check, seconds=6):
+        end = time.monotonic() + seconds
+        while not check():
+            self.assertLess(time.monotonic(), end, "\n".join(self.says("")))
+            await asyncio.sleep(0.02)
+
+    async def launch(self, extra=(), accounts=(("1", "mine"),), count=40, **cfg):
+        rows = [f"name{i}" for i in range(count)]
+        self.meta.taken.update(rows)
+        self.meta.taken.update(extra)
+        with open(self.list, "w") as f:
+            f.write("\n".join([*rows, *extra]) + "\n")
+        for pid, name in accounts:
+            self.meta.account(pid, name)
+            self.store.add(pid, "good", name)
+        self.cfg = config.tidy({**config.DEFAULTS, "selected_list": self.list, "priority_list": "", "snipe_mode": True,
+                                "webhook_enabled": True, "webhook_url": self.meta.url + "/hook", **cfg})
+        self.engine = engine.Engine(self.cfg, lambda kind, **info: self.events.append((kind, info)), self.store,
+                                    os.path.join(self.dir.name, "memory.json"))
+        self.addAsyncCleanup(self.engine.close)
+        await self.engine.open()
+        self.assertTrue(await self.engine.start())
+        await self.until(lambda: self.engine.book.passes >= 2)
+
+    def titles(self):
+        return [h["embeds"][0]["title"] for h in self.meta.hooks]
+
+    async def test_checks_share_a_few_connections(self):
+        await self.launch(count=200)
+        await self.until(lambda: self.engine.checks > 600)
+        self.assertLessEqual(self.engine.lines.opened, 64)
+        self.assertEqual(self.engine.lost, 0)
+
+    async def test_running_out_of_new_connections_does_not_slow_down_the_open_ones(self):
+        await self.launch(count=200)
+
+        async def no_ports():
+            await asyncio.sleep(0.05)
+            raise asyncio.TimeoutError
+        self.engine.lines._open = no_ports
+        before = self.engine.checks
+        await asyncio.sleep(2.5)
+        self.assertGreater(self.engine.checks - before, 500)
+        self.assertEqual(self.engine.snapshot()["mode"], speed.OPEN)
+        self.meta.taken.discard("name7")
+        await self.until(lambda: self.engine.claimed)
+
+    async def test_no_network_is_noticed_without_hammering_and_recovers(self):
+        await self.launch()
+        works = self.engine.lines._open
+
+        async def no_network():
+            raise OSError("Network is unreachable")
+        self.engine.lines._open = no_network
+        for line in list(self.engine.lines._all):
+            line.transport.abort()
+        before = self.engine.checks
+        await self.until(lambda: self.engine.snapshot()["mode"] == speed.LIMITED)
+        self.assertLess(self.engine.checks - before, 400)
+        self.assertEqual(len(self.says("can't connect to Meta")), 1)
+        self.engine.lines._open = works
+        await self.until(lambda: self.engine.snapshot()["mode"] == speed.OPEN, 15)
+
+    async def test_a_freed_name_is_claimed_confirmed_and_reported_once(self):
+        await self.launch()
+        self.meta.taken.discard("name7")
+        await self.until(lambda: self.engine.claimed and self.meta.hooks)
+        self.assertEqual(self.meta.accounts["1"]["name"], "name7")
+        row = self.store.load()[0]
+        self.assertEqual((row["username"], row["sniped"], row["locked"]), ("name7", "name7", True))
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.titles(), ["Claimed  name7"])
+        self.assertEqual(self.meta.hooks[0]["embeds"][0]["thumbnail"]["url"], "https://example.com/name7.png?a=1&b=2")
+        self.assertEqual(self.happened("claimed"), [{"name": "name7", "account": "account 1 (name7)"}])
+
+    async def test_a_fake_ok_from_meta_is_not_a_claim(self):
+        await self.launch()
+        self.meta.claim_reply["*"] = {"data": {"fxim_update_identity_username": {"identity": {"id": "1"}}}}
+        self.meta.taken.discard("name7")
+        await self.until(lambda: "name7" in self.engine.book.dead)
+        self.assertEqual((self.engine.claimed, self.engine.claimer.false_wins, self.titles()), (0, 1, []))
+        self.assertEqual(self.engine.claimer.blocker(self.engine.claimer.accounts[0]), None)
+
+    async def test_a_slow_profile_page_does_not_turn_a_win_into_a_loss(self):
+        await self.launch()
+        self.meta.page_lag = 0.5
+        self.meta.taken -= {"name7", "name8"}
+        await self.until(lambda: self.engine.claimed)
+        self.assertEqual(self.engine.claimer.false_wins, 0)
+        won = self.meta.accounts["1"]["name"]
+        await self.until(lambda: f"Claimed  {won}" in self.titles())
+        self.assertEqual({n for _, _, n in self.meta.claims}, {won})
+
+    async def test_a_win_is_kept_when_the_profile_page_is_down(self):
+        await self.launch()
+        self.meta.pages_down = True
+        self.meta.taken.discard("name7")
+        await self.until(lambda: self.meta.hooks)
+        self.assertIn("didn't load", self.meta.hooks[0]["embeds"][0]["fields"][1]["value"])
+        self.assertTrue(self.store.load()[0]["locked"])
+
+    async def test_a_claimed_name_stays_safe_after_a_restart_from_the_original_creds(self):
+        await self.launch()
+        with open(self.store.path) as f:
+            original = f.read()
+        self.meta.taken.discard("name7")
+        await self.until(lambda: self.engine.claimed)
+        await self.engine.close()
+        with open(self.store.path, "w") as f:
+            f.write(original)
+        rows = [f"name{i}" for i in range(40) if i != 7]
+        with open(self.list, "w") as f:
+            f.write("\n".join(rows) + "\n")
+        self.engine = engine.Engine(self.cfg, lambda kind, **info: self.events.append((kind, info)), self.store,
+                                    os.path.join(self.dir.name, "memory.json"))
+        self.addAsyncCleanup(self.engine.close)
+        await self.engine.open()
+        await self.engine.start()
+        self.assertEqual(self.engine.claimer.blocker(self.engine.claimer.accounts[0]), "holds name7")
+        self.meta.taken.discard("name9")
+        await self.until(lambda: self.engine.found)
+        self.assertEqual(self.meta.accounts["1"]["name"], "name7")
+
+    async def test_the_same_profile_added_twice_is_used_once(self):
+        self.meta.account("1", "mine")
+        with open(self.store.path, "w") as f:
+            json.dump([{"PROFILE_ID": "1", "fs": "good"}, {"PROFILE_ID": "1", "fs": "stale"}], f)
+        await self.launch(accounts=())
+        self.assertEqual([(a.number, a.fs) for a in self.engine.claimer.accounts], [(1, "good")])
+        self.assertTrue(self.says("same profile as account 1"))
+        await self.engine.claimer.reload()
+        self.assertEqual(len(self.engine.claimer.accounts), 1)
+
+    async def test_a_name_meta_refuses_is_left_alone(self):
+        self.meta.refused.add("ghost")
+        await self.launch(extra=["ghost"])
+        self.meta.taken.discard("ghost")
+        await self.until(lambda: "ghost" in self.engine.book.dead)
+        fired = len(self.meta.claims)
+        self.assertLess(fired, 25)
+        await asyncio.sleep(1)
+        self.assertEqual(len(self.meta.claims), fired)
+        await self.engine.close()
+        self.events.clear()
+        await self.launch(extra=["ghost"], accounts=())
+        self.meta.taken.discard("ghost")
+        await asyncio.sleep(0.5)
+        self.assertEqual(len(self.meta.claims), fired)
+        self.assertEqual(self.titles(), [])
+
+    async def test_a_dead_name_that_comes_back_to_life_is_claimed(self):
+        self.meta.refused.add("ghost")
+        await self.launch(extra=["ghost"])
+        self.meta.taken.discard("ghost")
+        await self.until(lambda: "ghost" in self.engine.book.dead)
+        self.meta.refused.discard("ghost")
+        self.engine.book.dead["ghost"]["next"] = 0
+        await self.until(lambda: self.engine.claimed)
+        self.assertEqual(self.meta.accounts["1"]["name"], "ghost")
+
+    async def test_old_refused_names_are_asked_about_instead_of_fired_at(self):
+        self.meta.refused.add("ghost")
+        await self.launch(extra=["ghost"])
+        self.meta.taken.discard("ghost")
+        await self.until(lambda: "ghost" in self.engine.book.dead)
+        dead = self.engine.book.dead["ghost"]
+        dead.update(next=0, moving=False)
+        self.engine.book.entries["ghost"].last = -1e9
+        self.meta.claims.clear()
+        await self.until(lambda: dead["tries"] == 2)
+        self.assertEqual(self.meta.claims, [])
+
+    async def test_accounts_holding_a_wanted_name_are_not_used(self):
+        await self.launch(extra=["rare"], accounts=(("1", "rare"), ("2", "spare")))
+        self.assertTrue(self.says("holds rare, so it won't be used"))
+        self.meta.taken.discard("name3")
+        await self.until(lambda: self.engine.claimed)
+        self.assertEqual({i: a["name"] for i, a in self.meta.accounts.items()}, {"1": "rare", "2": "name3"})
+
+    async def test_protection_can_be_switched_off(self):
+        await self.launch(extra=["rare"], accounts=(("1", "rare"),), protect_names=False)
+        self.meta.taken.discard("name3")
+        await self.until(lambda: self.engine.claimed)
+        self.assertEqual(self.meta.accounts["1"]["name"], "name3")
+        await asyncio.sleep(0.4)
+        self.assertEqual({n for _, _, n in self.meta.claims}, {"name3"})
+
+    async def test_one_account_never_throws_a_fresh_win_away(self):
+        self.meta.claim_delay = 0.05
+        await self.launch()
+        self.meta.taken -= {"name1", "name2", "name3"}
+        await self.until(lambda: self.engine.claimed)
+        first = self.meta.accounts["1"]["name"]
+        await asyncio.sleep(0.8)
+        self.assertEqual(self.meta.accounts["1"]["name"], first)
+        self.assertEqual(self.engine.claimed, 1)
+        self.assertTrue(self.says("not claimed: account 1"))
+
+    async def test_new_capitalisation_updates_the_list(self):
+        await self.launch(extra=["Cool"])
+        self.meta.taken.discard("Cool")
+        self.meta.taken.add("COOL")
+        await self.until(lambda: self.engine.renamed)
+        with open(self.list) as f:
+            self.assertIn("COOL", f.read().split())
+        self.assertEqual(self.happened("renamed"), [{"old": "Cool", "new": "COOL"}])
+        await self.engine.close()
+        self.assertEqual(self.titles(), ["Capitalisation changed"])
+
+    async def test_when_everything_looks_free_nothing_is_claimed(self):
+        await self.launch()
+        self.meta.mode = "bounce"
+        await self.until(lambda: self.engine.speed.mode == speed.BLOCKED)
+        await asyncio.sleep(0.5)
+        self.assertEqual((self.engine.claimed, self.engine.found, self.titles()), (0, 0, []))
+        self.assertLessEqual(len({n for _, _, n in self.meta.claims}), 2)
+        self.engine.speed.resume_at = 0
+        await self.until(lambda: self.engine.speed.blocks == 2)
+        self.meta.mode = "normal"
+        self.engine.speed.resume_at = 0
+        await self.until(lambda: self.engine.speed.mode != speed.BLOCKED)
+        self.meta.taken.discard("name9")
+        await self.until(lambda: self.engine.claimed)
+
+    async def test_blocked_from_the_very_start(self):
+        self.meta.mode = "bounce"
+        with self.assertRaises(AssertionError):
+            await self.launch()
+        self.assertEqual(self.engine.speed.mode, speed.BLOCKED)
+        self.assertEqual((self.meta.claims, self.engine.found), ([], 0))
+
+    async def test_a_cooling_account_rests_while_the_other_claims(self):
+        self.meta.claim_reply["1"] = COOL
+        await self.launch(accounts=(("1", "mine"), ("2", "spare")))
+        self.meta.refused.add("name4")
+        self.meta.taken.discard("name4")
+        await self.until(lambda: "name4" in self.engine.book.dead)
+        self.assertIn("cooling down", self.engine.claimer.blocker(self.engine.claimer.accounts[0]))
+        self.assertIsNone(self.engine.claimer.blocker(self.engine.claimer.accounts[1]))
+        self.meta.claims.clear()
+        self.meta.taken.discard("name5")
+        await self.until(lambda: self.engine.claimed)
+        self.assertEqual({pid for _, pid, _ in self.meta.claims}, {"2"})
+
+    async def test_an_expired_login_is_reported_once(self):
+        self.meta.account("9", "gone", fs="new")
+        self.store.add("9", "stale", "gone")
+        await self.launch()
+        await self.until(lambda: self.meta.hooks)
+        self.assertEqual(self.titles(), ["Account login expired"])
+        self.assertEqual([self.engine.claimer.blocker(a) for a in self.engine.claimer.accounts], ["login expired", None])
+        await self.engine.claimer.refresh(self.engine.claimer.accounts[0])
+        self.assertEqual(len(self.happened("login")), 1)
+
+    async def test_stopping_mid_claim_still_reports_the_win(self):
+        self.meta.claim_delay = 0.4
+        await self.launch()
+        self.meta.taken.discard("name5")
+        await self.until(lambda: self.meta.claims)
+        await self.engine.close()
+        self.assertEqual((self.engine.claimed, self.titles()), (1, ["Claimed  name5"]))
+
+    async def test_without_accounts_free_names_are_still_announced_once(self):
+        await self.launch(accounts=(), snipe_mode=False, webhook_template="go get {name}")
+        self.meta.taken.discard("name6")
+        await self.until(lambda: self.engine.found and self.meta.hooks)
+        await asyncio.sleep(0.4)
+        self.assertEqual(self.titles(), ["Available  name6"])
+        self.assertEqual(self.meta.hooks[0]["embeds"][0]["description"], "go get name6")
+
+    async def test_discord_retries_and_notices_a_deleted_webhook(self):
+        await self.launch(accounts=(), snipe_mode=False)
+        self.meta.hook_status = [429, 500]
+        self.engine.discord.problem("one", "x")
+        await self.until(lambda: len(self.meta.hooks) == 3, 8)
+        self.meta.hook_status = [404]
+        self.engine.discord.problem("two", "x")
+        await self.until(lambda: self.says("no longer exists"))
+        self.engine.discord.problem("three", "x")
+        await asyncio.sleep(0.2)
+        self.assertEqual(len(self.meta.hooks), 4)
+
+    async def test_single_pass_mode_stops_by_itself(self):
+        self.meta.delay = 0
+        with self.assertRaises(AssertionError):
+            await self.launch(loop_mode=False)
+        self.assertFalse(self.engine.running)
+        self.assertEqual({self.meta.checked[f"name{i}"] for i in range(40)}, {1})
+
+    async def test_swap_fire_keeps_trying_until_the_name_drops(self):
+        await self.launch()
+        job = asyncio.ensure_future(self.engine.claim_now("name8", 3.0, 0.05))
+        await asyncio.sleep(0.6)
+        self.meta.taken.discard("name8")
+        self.assertIn("CLAIMED name8", await job)
+        self.assertGreater(len(self.meta.claims), 5)
+
+    async def test_quick_check(self):
+        await self.launch(snipe_mode=False)
+        self.assertEqual(await self.engine.quick_check("name1"), ("name1: taken", False))
+        self.assertEqual(await self.engine.quick_check("unused"), ("unused is AVAILABLE", True))
+
+
+if __name__ == "__main__":
+    unittest.main()
