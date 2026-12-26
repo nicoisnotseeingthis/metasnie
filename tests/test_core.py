@@ -14,8 +14,10 @@ sys.path[:0] = [os.path.dirname(os.path.dirname(os.path.abspath(__file__))), os.
 from core import claims, config, engine, lines, meta, names, speed, storage  # noqa: E402
 from fake_meta import FakeMeta  # noqa: E402
 
-claims.VERIFY_DELAYS, claims.VERIFY_LONGER = (0.02, 0.05, 0.1), (0.3, 0.4)
+claims.VERIFY_DELAYS = (0.02, 0.05, 0.1, 0.3, 0.4)
 COOL = {"data": {"fxim_update_identity_username": {"error": {"description": "Please try again later"}}}}
+REFUSED = {"data": {"fxim_update_identity_username": {"error": {"error_code": "USERNAME_VALIDATION_FAILED"}}}}
+FAKE_OK = {"data": {"fxim_update_identity_username": {"identity": {"id": "1"}}}}
 
 
 class ReadingReplies(unittest.TestCase):
@@ -74,6 +76,33 @@ class Files(unittest.TestCase):
                          [("123", "tok", True, True)])
         if os.name == "posix":
             self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+
+    def test_only_locks_set_by_hand_count(self):
+        store = storage.Accounts(self.path)
+        rows = [{"PROFILE_ID": i, "fs": "x", "sniped": sniped, "locked": locked}
+                for i, sniped, locked in (("1", "name", True), ("2", "null", True), ("3", None, False))]
+        store.save(rows)
+        self.assertEqual([r["locked"] for r in store.load()], [False, True, False])
+        self.assertEqual([claims.Account(1, r).enabled for r in store.load()], [True, False, True])
+
+    def test_a_list_with_a_broken_character_still_works(self):
+        path = os.path.join(self.dir.name, "list.txt")
+        with open(path, "wb") as f:
+            f.write(b"Good\ncaf\xe9\nOther\n")
+        self.assertEqual(storage.read_names(path), ["Good", "Other"])
+        storage.rename_in_list(path, "Good", "GOOD")
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"GOOD\ncaf\xe9\nOther\n")
+
+    def test_a_damaged_history_is_ignored(self):
+        store = storage.Accounts(self.path)
+        for text in ("", "[]", "{", '{"held": 1, "left": {}}', '{"held": {}}', '{"held": {"1": "x"}, "left": {}}'):
+            with open(store.history_path, "w") as f:
+                f.write(text)
+            self.assertEqual(store.history(), ({}, {}))
+        store.save_history({"1": ("Name", 5)}, {f"n{i}": i for i in range(300)})
+        held, left = store.history()
+        self.assertEqual((held, len(left), "n299" in left, "n0" in left), ({"1": ("Name", 5)}, 200, True, False))
 
     def test_webhook_is_kept_out_of_the_shared_config(self):
         old = config.CONFIG, config.SECRETS
@@ -155,6 +184,16 @@ class Names(unittest.TestCase):
         got = self.picks(book, 4)
         self.assertGreater(book.passes, 50)
         self.assertGreaterEqual(min(got.count("a"), got.count("b")), max(got.count("c"), got.count("d")))
+
+    def test_spellings_take_turns_while_a_dead_name_waits(self):
+        book = self.book(["Cool", "other"])
+        entry = book.entries["cool"]
+        self.assertEqual([book.spelling(entry) for _ in range(3)], ["Cool"] * 3)
+        book.bury("cool")
+        self.assertEqual({book.spelling(entry) for _ in range(4)}, {"Cool", "cool", "COOL"})
+        book.try_soon(entry)
+        self.assertEqual([book.spelling(entry) for _ in range(3)], ["Cool"] * 3)
+        self.assertFalse(book.just_freed("cool"))
 
     def test_a_name_freed_but_refused_is_retried_quickly_at_first(self):
         book = self.book([f"n{i}" for i in range(1000)])
@@ -432,12 +471,40 @@ class Live(unittest.IsolatedAsyncioTestCase):
             self.store.add(pid, "good", name)
         self.cfg = config.tidy({**config.DEFAULTS, "selected_list": self.list, "priority_list": "", "snipe_mode": True,
                                 "webhook_enabled": True, "webhook_url": self.meta.url + "/hook", **cfg})
+        self.store.save(self.store.load())
+        with open(self.store.path) as f:
+            self.original_creds = f.read()
+        await self.begin()
+
+    async def begin(self):
         self.engine = engine.Engine(self.cfg, lambda kind, **info: self.events.append((kind, info)), self.store,
                                     os.path.join(self.dir.name, "memory.json"))
         self.addAsyncCleanup(self.engine.close)
         await self.engine.open()
         self.assertTrue(await self.engine.start())
         await self.until(lambda: self.engine.book.passes >= 2)
+
+    async def restart_like_github(self):
+        """The state folder is kept, creds.json is written again from the secret."""
+        await self.engine.close()
+        with open(self.store.path, "w") as f:
+            f.write(self.original_creds)
+        await self.begin()
+
+    def rest(self, seconds):
+        patch = mock.patch.multiple(claims, REST=seconds, HANDS_OFF=seconds)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def drop(self, *free):
+        self.meta.taken -= set(free)
+
+    def rename_by_hand(self, profile_id, name):
+        self.meta.taken.discard(self.meta.accounts[profile_id]["name"])
+        self.meta.account(profile_id, name)
+
+    def on(self):
+        return {i: a["name"] for i, a in self.meta.accounts.items()}
 
     def titles(self):
         return [h["embeds"][0]["title"] for h in self.meta.hooks]
@@ -458,7 +525,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
         before = self.engine.checks
         await asyncio.sleep(2.5)
         self.assertGreater(self.engine.checks - before, 500)
-        self.assertEqual(self.engine.snapshot()["mode"], speed.OPEN)
+        self.assertEqual(self.engine.speed.mode, speed.OPEN)
         self.meta.taken.discard("name7")
         await self.until(lambda: self.engine.claimed)
 
@@ -484,7 +551,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
         await self.until(lambda: self.engine.claimed and self.meta.hooks)
         self.assertEqual(self.meta.accounts["1"]["name"], "name7")
         row = self.store.load()[0]
-        self.assertEqual((row["username"], row["sniped"], row["locked"]), ("name7", "name7", True))
+        self.assertEqual((row["username"], row["sniped"], row["locked"]), ("name7", "name7", False))
         await asyncio.sleep(0.3)
         self.assertEqual(self.titles(), ["Claimed  name7"])
         self.assertEqual(self.meta.hooks[0]["embeds"][0]["thumbnail"]["url"], "https://example.com/name7.png?a=1&b=2")
@@ -492,7 +559,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_fake_ok_from_meta_is_not_a_claim(self):
         await self.launch()
-        self.meta.claim_reply["*"] = {"data": {"fxim_update_identity_username": {"identity": {"id": "1"}}}}
+        self.meta.claim_reply["*"] = FAKE_OK
         self.meta.taken.discard("name7")
         await self.until(lambda: "name7" in self.engine.book.dead)
         self.assertEqual((self.engine.claimed, self.engine.claimer.false_wins, self.titles()), (0, 1, []))
@@ -514,29 +581,116 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.meta.taken.discard("name7")
         await self.until(lambda: self.meta.hooks)
         self.assertIn("didn't load", self.meta.hooks[0]["embeds"][0]["fields"][1]["value"])
-        self.assertTrue(self.store.load()[0]["locked"])
+        self.assertEqual(self.store.load()[0]["username"], "name7")
 
-    async def test_a_claimed_name_stays_safe_after_a_restart_from_the_original_creds(self):
+    async def test_an_account_claims_again_without_any_help(self):
+        self.rest(0.5)
         await self.launch()
-        with open(self.store.path) as f:
-            original = f.read()
-        self.meta.taken.discard("name7")
-        await self.until(lambda: self.engine.claimed)
+        self.drop("name1")
+        await self.until(lambda: self.engine.claimed == 1)
+        await asyncio.sleep(1.1)
+        self.drop("name2")
+        await self.until(lambda: self.engine.claimed == 2 and len(self.meta.hooks) == 2)
+        self.assertEqual(self.on(), {"1": "name2"})
+        self.assertTrue(self.says("CLAIMED name2 on account 1 (name2), which gave up name1 for it"))
+        self.assertIn({"name": "Gave up", "value": "`name1`", "inline": True}, self.meta.hooks[1]["embeds"][0]["fields"])
+        await self.until(lambda: "name1" in self.engine.book.dead)      # seen as free, but left alone
+        await asyncio.sleep(0.3)
+        self.assertEqual({n for _, _, n in self.meta.claims}, {"name1", "name2"})
+        self.assertEqual((self.on(), self.titles()), ({"1": "name2"}, ["Claimed  name1", "Claimed  name2"]))
+
+    async def test_accounts_never_take_each_others_old_names_in_circles(self):
+        self.rest(0.5)
+        await self.launch(accounts=(("1", "name1"), ("2", "name2")))
+        self.drop("name3")
+        await self.until(lambda: self.engine.claimed == 1)
+        self.assertEqual(self.on(), {"1": "name3", "2": "name2"})
+        await self.until(lambda: "name1" in self.engine.book.dead)
+        self.drop("name4")
+        await self.until(lambda: self.engine.claimed == 2)
+        self.assertEqual(self.on(), {"1": "name3", "2": "name4"})
+        await self.until(lambda: "name2" in self.engine.book.dead)
+        await self.restart_like_github()
+        for key in ("name1", "name2"):
+            self.engine.book.revive(key)
+        await self.until(lambda: {"name1", "name2"} <= set(self.engine.book.dead))
+        self.assertEqual({n for _, _, n in self.meta.claims}, {"name3", "name4"})
+        self.drop("name5")
+        await self.until(lambda: self.engine.claimed == 1)
+        self.assertEqual(self.on(), {"1": "name5", "2": "name4"})
+
+    async def test_an_old_name_is_a_new_chance_once_somebody_else_had_it(self):
+        self.rest(0.5)
+        await self.launch(accounts=(("1", "name1"),))
+        self.drop("name2")
+        await self.until(lambda: "name1" in self.engine.book.dead)
+        self.meta.taken.add("Name1")
+        self.engine.book.dead["name1"]["next"], self.engine.book.entries["name1"].last = 0, -1e9
+        await self.until(lambda: self.engine.renamed and "name1" not in self.engine.claimer.left)
+        self.drop("Name1")
+        await self.until(lambda: self.engine.claimed == 2)
+        self.assertEqual(self.on(), {"1": "Name1"})
+
+    async def test_a_new_owner_with_other_capitals_is_noticed_while_the_name_is_set_aside(self):
+        self.rest(0.5)
+        with mock.patch.object(names, "DEAD_GAP", 0.05):
+            await self.launch(accounts=(("1", "name1"),))
+            self.drop("name2")
+            await self.until(lambda: "name1" in self.engine.book.dead)
+            self.assertGreater(self.engine.book.dead["name1"]["next"], time.time() + 30)
+            self.meta.taken.add("NAME1")
+            await self.until(lambda: self.engine.renamed and "name1" not in self.engine.claimer.left)
+        self.assertEqual(self.engine.book.entries["name1"].name, "NAME1")
+
+    async def test_after_a_restart_the_tool_knows_its_names_even_when_the_profile_pages_are_down(self):
+        self.rest(0.5)
+        await self.launch(accounts=(("1", "plain"),))
+        self.drop("name1")
+        await self.until(lambda: self.engine.claimed == 1)
+        self.meta.pages_down = True
+        await self.restart_like_github()
+        self.assertEqual(self.engine.claimer.accounts[0].name, "name1")
+        self.meta.pages_down = False
+        await asyncio.sleep(1.1)
+        self.drop("name2")
+        await self.until(lambda: self.engine.claimed == 1)
+        self.assertTrue(self.says("CLAIMED name2 on account 1 (name2), which gave up name1 for it"))
+
+    async def test_a_name_that_changed_while_we_were_off_counts_as_given_up(self):
+        await self.launch(accounts=(("1", "name1"), ("2", "spare")))
         await self.engine.close()
-        with open(self.store.path, "w") as f:
-            f.write(original)
-        rows = [f"name{i}" for i in range(40) if i != 7]
-        with open(self.list, "w") as f:
-            f.write("\n".join(rows) + "\n")
-        self.engine = engine.Engine(self.cfg, lambda kind, **info: self.events.append((kind, info)), self.store,
-                                    os.path.join(self.dir.name, "memory.json"))
-        self.addAsyncCleanup(self.engine.close)
-        await self.engine.open()
-        await self.engine.start()
-        self.assertEqual(self.engine.claimer.blocker(self.engine.claimer.accounts[0]), "holds name7")
-        self.meta.taken.discard("name9")
-        await self.until(lambda: self.engine.found)
-        self.assertEqual(self.meta.accounts["1"]["name"], "name7")
+        self.rename_by_hand("1", "temporary")
+        await self.begin()
+        self.assertIn("name1", self.engine.claimer.left)
+        await asyncio.sleep(0.4)
+        self.assertEqual(self.meta.claims, [])
+
+    async def test_when_all_accounts_just_got_a_name_the_rest_is_reported_and_left_alone(self):
+        await self.launch()
+        self.drop("name1", "name2", "name3")
+        await self.until(lambda: self.engine.claimed == 1 and self.engine.found == 2)
+        got = self.on()["1"]
+        self.assertEqual(set(self.engine.claimer.left) - {"mine"}, {"name1", "name2", "name3"} - {got})
+        self.rest(0)
+        for _ in range(3):
+            tries = {key: d["tries"] for key, d in self.engine.book.dead.items() if key != "mine"}
+            for key in tries:
+                self.engine.book.dead[key]["next"] = 0
+                self.engine.book.entries[key].last = -1e9
+            await self.until(lambda: all(self.engine.book.dead[k]["tries"] > n for k, n in tries.items()))  # noqa: B023
+        self.assertEqual((self.on()["1"], self.engine.claimed, self.engine.found), (got, 1, 2))
+
+    async def test_a_name_changed_by_hand_is_not_snatched_away(self):
+        await self.launch(accounts=(("1", "name1"), ("2", "spare")))
+        self.rename_by_hand("1", "temporary")
+        await asyncio.sleep(0.4)
+        await self.engine.claimer.refresh(self.engine.claimer.accounts[0])
+        self.assertIn("name1", self.engine.claimer.left)
+        await asyncio.sleep(0.4)
+        self.assertEqual((self.meta.claims, self.engine.found), ([], 0))
+        self.rename_by_hand("2", "name1")
+        await self.engine.claimer.refresh(self.engine.claimer.accounts[1])
+        self.assertEqual(set(self.engine.claimer.left), {"spare"})
 
     async def test_the_same_profile_added_twice_is_used_once(self):
         self.meta.account("1", "mine")
@@ -550,18 +704,17 @@ class Live(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_name_meta_refuses_is_left_alone(self):
         self.meta.refused.add("ghost")
-        await self.launch(extra=["ghost"])
-        self.meta.taken.discard("ghost")
-        await self.until(lambda: "ghost" in self.engine.book.dead)
-        fired = len(self.meta.claims)
-        self.assertLess(fired, 25)
-        await asyncio.sleep(1)
-        self.assertEqual(len(self.meta.claims), fired)
-        await self.engine.close()
-        self.events.clear()
-        await self.launch(extra=["ghost"], accounts=())
-        self.meta.taken.discard("ghost")
-        await asyncio.sleep(0.5)
+        with mock.patch.object(names, "RETRY_MOVED", (60,) * 13):
+            await self.launch(extra=["ghost"])
+            self.meta.taken.discard("ghost")
+            await self.until(lambda: "ghost" in self.engine.book.dead)
+            fired = len(self.meta.claims)
+            self.assertLess(fired, 25)
+            await asyncio.sleep(1)
+            self.assertEqual(len(self.meta.claims), fired)
+            await self.engine.close()
+            await self.begin()
+            await asyncio.sleep(0.5)
         self.assertEqual(len(self.meta.claims), fired)
         self.assertEqual(self.titles(), [])
 
@@ -587,20 +740,92 @@ class Live(unittest.IsolatedAsyncioTestCase):
         await self.until(lambda: dead["tries"] == 2)
         self.assertEqual(self.meta.claims, [])
 
-    async def test_accounts_holding_a_wanted_name_are_not_used(self):
-        await self.launch(extra=["rare"], accounts=(("1", "rare"), ("2", "spare")))
-        self.assertTrue(self.says("holds rare, so it won't be used"))
-        self.meta.taken.discard("name3")
+    async def test_an_account_without_a_name_from_the_list_goes_first(self):
+        await self.launch(accounts=(("1", "name1"), ("2", "spare")))
+        self.drop("name3")
         await self.until(lambda: self.engine.claimed)
-        self.assertEqual({i: a["name"] for i, a in self.meta.accounts.items()}, {"1": "rare", "2": "name3"})
+        self.assertEqual(self.on(), {"1": "name1", "2": "name3"})
+        self.assertEqual({pid for _, pid, _ in self.meta.claims}, {"2"})
+        self.assertFalse(self.says("gave up"))
 
-    async def test_protection_can_be_switched_off(self):
-        await self.launch(extra=["rare"], accounts=(("1", "rare"),), protect_names=False)
-        self.meta.taken.discard("name3")
+    async def test_names_that_drop_together_go_to_different_accounts(self):
+        self.meta.claim_delay = 0.1
+        await self.launch(accounts=(("1", "mine"), ("2", "name2")))
+        self.drop("name3", "name4")
+        await self.until(lambda: self.engine.claimed == 2)
+        self.assertEqual(set(self.on().values()), {"name3", "name4"})
+
+    async def test_names_can_be_protected(self):
+        await self.launch(accounts=(("1", "name1"),), protect_names=True)
+        self.assertTrue(self.says("holds name1, so it won't be used"))
+        self.drop("name3")
+        await self.until(lambda: self.engine.found)
+        self.assertEqual((self.on(), self.meta.claims), ({"1": "name1"}, []))
+
+    async def test_locks_from_older_versions_do_not_keep_an_account_from_claiming(self):
+        self.meta.account("1", "name1")
+        with open(self.store.path, "w") as f:
+            json.dump([{"PROFILE_ID": "1", "fs": "good", "username": "name1", "sniped": "name1", "locked": True}], f)
+        await self.launch(accounts=())
+        self.drop("name3")
         await self.until(lambda: self.engine.claimed)
-        self.assertEqual(self.meta.accounts["1"]["name"], "name3")
-        await asyncio.sleep(0.4)
-        self.assertEqual({n for _, _, n in self.meta.claims}, {"name3"})
+        self.assertEqual(self.on(), {"1": "name3"})
+
+    async def test_another_account_steps_in_when_the_first_has_trouble(self):
+        self.meta.claim_reply["1"] = {"errors": [{"message": "Something went wrong"}]}
+        await self.launch(accounts=(("1", "mine"), ("2", "name2")))
+        self.drop("name3")
+        await self.until(lambda: self.engine.claimed)
+        self.assertEqual(self.on(), {"1": "mine", "2": "name3"})
+
+    async def test_an_account_that_is_quietly_refused_does_not_hold_up_the_others(self):
+        self.rest(0.5)
+        self.meta.claim_reply["1"] = REFUSED
+        await self.launch(accounts=(("1", "mine"), ("2", "other")))
+        self.drop("name3")
+        await self.until(lambda: self.engine.claimed == 1)
+        self.assertEqual(self.on(), {"1": "mine", "2": "name3"})
+        self.assertTrue(self.says("account 1 (mine): Meta didn't let this account change its name"))
+        await asyncio.sleep(1.1)
+        self.meta.claims.clear()
+        self.drop("name4")
+        await self.until(lambda: self.engine.claimed == 2)
+        self.assertEqual({pid for _, pid, _ in self.meta.claims}, {"2"})
+
+    async def test_an_account_whose_wins_are_never_real_goes_last(self):
+        self.meta.claim_reply["1"] = FAKE_OK
+        with mock.patch.object(names, "RETRY_MOVED", (0,) * 13):
+            await self.launch(accounts=(("1", "mine"), ("2", "name2")))
+            self.drop("name3")
+            await self.until(lambda: self.engine.claimed)
+        self.assertEqual((self.on(), self.engine.claimer.false_wins), ({"1": "mine", "2": "name3"}, 1))
+        self.assertTrue(self.says("account 1 (mine): Meta didn't let this account change its name"))
+
+    async def test_a_name_that_nobody_really_gets_is_not_held_against_the_accounts(self):
+        self.meta.claim_reply["*"] = FAKE_OK
+        with mock.patch.object(names, "RETRY_MOVED", (0,) * 13):
+            await self.launch(accounts=(("1", "mine"), ("2", "name2")))
+            self.drop("name3")
+            await self.until(lambda: self.engine.claimer.false_wins >= 3)
+        self.assertEqual([self.engine.claimer.status(a) for a in self.engine.claimer.accounts], ["ready", "ready"])
+        self.meta.claim_reply.clear()
+        self.drop("name4")
+        await self.until(lambda: "name4" in self.on().values())
+        self.assertEqual(self.on()["1"], "name4")
+
+    async def test_a_refused_name_that_got_an_owner_while_we_were_off_is_watched_again(self):
+        self.meta.refused.add("ghost")
+        await self.launch(extra=["ghost"])
+        self.drop("ghost")
+        await self.until(lambda: "ghost" in self.engine.book.dead)
+        self.engine.book.dead["ghost"]["next"] = time.time() + 9999
+        await self.engine.close()
+        self.meta.refused.clear()
+        self.meta.taken.add("ghost")
+        await self.begin()
+        await self.until(lambda: "ghost" not in self.engine.book.dead)
+        self.drop("ghost")
+        await self.until(lambda: self.engine.claimed)
 
     async def test_one_account_never_throws_a_fresh_win_away(self):
         self.meta.claim_delay = 0.05
@@ -677,6 +902,45 @@ class Live(unittest.IsolatedAsyncioTestCase):
         await self.engine.close()
         self.assertEqual((self.engine.claimed, self.titles()), (1, ["Claimed  name5"]))
 
+    async def test_stopping_works_even_when_a_connection_is_freed_at_that_very_moment(self):
+        await self.launch()
+        for turns in range(5):
+            self.engine.lines.take = lambda: None
+            self.engine.dial.wait = lambda *_: 0.4
+            await self.until(lambda: not self.engine._in_flight)
+            self.engine._slot.set()
+            for _ in range(turns):
+                await asyncio.sleep(0)
+            _, late = await asyncio.wait([asyncio.ensure_future(self.engine.stop())], timeout=3)
+            self.assertFalse(late, turns)
+            await self.engine.start()
+
+    async def test_start_right_after_stop_waits_for_the_claim_that_is_going_through(self):
+        self.meta.claim_delay = 0.4
+        await self.launch()
+        self.meta.taken.discard("name5")
+        await self.until(lambda: self.meta.claims)
+        stops = [asyncio.ensure_future(self.engine.stop()) for _ in range(2)]
+        await asyncio.sleep(0.05)
+        self.assertEqual(await asyncio.gather(self.engine.start(), self.engine.start()), [True, True])
+        self.assertTrue(all(job.done() for job in stops))
+        self.assertEqual(self.engine.claimed, 1)
+        await self.until(lambda: self.engine.book.passes >= 2)
+        self.assertEqual((len(self.says("watching")), len(self.says("stopped"))), (2, 1))
+
+    async def test_an_unexpected_problem_does_not_end_the_run(self):
+        with mock.patch.object(engine, "CARRY_ON_AFTER", 0.05):
+            await self.launch()
+            book, next_name = self.engine.book, self.engine.book.next
+            book.next = mock.Mock(side_effect=[RuntimeError("one"), RuntimeError("two")])
+            self.engine.speed.tick = mock.Mock(side_effect=[ValueError("three"), None, None, None])
+            await self.until(lambda: self.engine.speed.tick.call_count >= 2)
+            book.next = next_name
+            before = self.engine.checks
+            await self.until(lambda: self.engine.checks > before + 50)
+        self.assertTrue(self.engine.running)
+        self.assertEqual(len(self.says("unexpected problem, carrying on")), 2)
+
     async def test_without_accounts_free_names_are_still_announced_once(self):
         await self.launch(accounts=(), snipe_mode=False, webhook_template="go get {name}")
         self.meta.taken.discard("name6")
@@ -711,6 +975,14 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.meta.taken.discard("name8")
         self.assertIn("CLAIMED name8", await job)
         self.assertGreater(len(self.meta.claims), 5)
+
+    async def test_swap_fire_moves_a_name_between_two_accounts(self):
+        await self.launch(accounts=(("1", "name1"), ("2", "name2")))
+        job = asyncio.ensure_future(self.engine.claim_now("name1", 3.0, 0.05))
+        await asyncio.sleep(0.4)
+        self.rename_by_hand("1", "temporary")
+        self.assertIn("CLAIMED name1 on account 2", await job)
+        self.assertEqual({pid for _, pid, _ in self.meta.claims}, {"2"})
 
     async def test_quick_check(self):
         await self.launch(snipe_mode=False)

@@ -8,7 +8,7 @@ import time
 import aiohttp
 
 from . import config, meta
-from .claims import Claimer
+from .claims import Claimer, wait_until
 from .discord import Discord
 from .lines import Lines
 from .names import NameBook
@@ -16,6 +16,7 @@ from .speed import BLOCKED, LIMITED, OPEN, Speed
 from .storage import DamagedFile
 
 ANNOUNCE_AGAIN = 12 * 3600
+CARRY_ON_AFTER = 5
 UNCONFIRMED_PER_MINUTE = 6
 CLAIMABLE = ("SUCCESS", "OK_GENERIC")
 WHY_NOT = {"ERROR_COLLISION": "taken", "ERROR_INVALID": "not a valid name", "ERROR_RESERVED": "reserved by Meta"}
@@ -91,8 +92,10 @@ class Engine:
         return len(self.book)
 
     async def start(self):
-        if self.running:
-            return True
+        while self._run and not self._run.done():
+            if self.running:
+                return True
+            await asyncio.wait([self._run])     # the last run is still finishing a claim
         if not self.load_names():
             self.log(f"no names to watch in {self.cfg.get('selected_list') or 'the selected list'}", "err")
             return False
@@ -105,7 +108,7 @@ class Engine:
         self.running, self.paused = True, False
         self._in_flight = self._dialing = 0
         self._picks.clear()
-        self._run = asyncio.ensure_future(self._main())
+        self._run = self._spawn(self._main(), set())
         hot = self.book.hot_count
         self.log(f"watching {len(self.book)} names" + (f", {hot} of them extra closely" if hot else ""))
         self._emit("state")
@@ -126,10 +129,10 @@ class Engine:
             await self._session.close()
 
     async def _main(self):
-        clock = asyncio.ensure_future(self._clock())
+        clock = asyncio.ensure_future(self._keep_going(self._clock))
         try:
-            await self._pump()
-            while self._in_flight or self._handling:
+            await self._keep_going(self._pump)
+            while self.running and (self._in_flight or self._handling):
                 await asyncio.sleep(0.05)
         finally:
             self.running = False
@@ -148,10 +151,21 @@ class Engine:
             self.log("stopped")
             self._emit("state")
 
+    async def _keep_going(self, work):
+        """A problem nobody thought of must not end a run that should last for months."""
+        while True:
+            try:
+                return await work()
+            except Exception as e:
+                self._tell(work.__name__, f"unexpected problem, carrying on: {e!r}")
+                await asyncio.sleep(CARRY_ON_AFTER)
+
     async def stop(self):
         if self._run and not self._run.done():
-            self._run.cancel()
-            await asyncio.gather(self._run, return_exceptions=True)
+            if self.running:
+                self.running = False
+                self._run.cancel()
+            await asyncio.wait([self._run])
 
     async def close(self):
         await self.stop()
@@ -172,6 +186,7 @@ class Engine:
         task = asyncio.ensure_future(coro)
         group.add(task)
         task.add_done_callback(finished)
+        return task
 
     def _save_memory(self):
         try:
@@ -243,10 +258,7 @@ class Engine:
                     if self.dial.mode == LIMITED:
                         self._starved_at = now
                     self._slot.clear()
-                    try:
-                        await asyncio.wait_for(self._slot.wait(), wait and min(wait, 0.5))
-                    except asyncio.TimeoutError:
-                        pass
+                    await wait_until(self._slot, min(wait or 0.5, 0.5))
                     continue
             entry = self.book.next(now)
             if entry is None:
@@ -306,15 +318,18 @@ class Engine:
 
     async def _check(self, entry, line):
         loop = asyncio.get_running_loop()
-        start = loop.time()
+        start, name = loop.time(), self.book.spelling(entry)
         try:
-            status = await self._head(entry.path, entry.name, line)
+            status = await self._head(entry.path if name == entry.name else meta.profile_path(name).encode(), name, line)
             took = loop.time() - start
             self.checks += 1
             if status in (meta.TAKEN, meta.FREE):
                 self.speed.ok(took)
                 self.latencies.append(took)
-                self._judge(entry, status == meta.TAKEN, loop.time())
+                if name == entry.name:
+                    self._judge(entry, status == meta.TAKEN, loop.time())
+                elif status == meta.TAKEN:
+                    self.book.try_soon(entry)
             elif status == meta.RATE:
                 self._blocked("Meta says too many requests")
             else:
@@ -339,10 +354,11 @@ class Engine:
 
     def _judge(self, entry, taken, now):
         if taken:
-            if entry.state == meta.FREE:
+            if entry.state == meta.FREE or entry.key in self.book.dead:
                 self.book.revive(entry.key)
                 self.book.moved(entry.key)
                 self._announced.pop(entry.key, None)
+            self.claimer.seen_taken(entry.key)
             entry.state, entry.seen_taken = meta.TAKEN, now
             self._recent.append(now)
             self._taken.append(entry)
@@ -443,12 +459,13 @@ class Engine:
         if not (trusted and sniping) and not await self._is_real(entry):
             return
         why, dead = "", entry.key in self.book.dead
+        known = sniping and entry.key in self.claimer.left
         if sniping and dead and not self.book.just_freed(entry.key):
             status = await self.claimer.validate(name)
             if status and status not in CLAIMABLE:
                 return await self._not_claimable(entry, moved, WHY_NOT.get(status, status))
         if sniping:
-            result = await self.claimer.claim(name, seen_at, None if moved else 0, gentle=dead)
+            result = await self.claimer.claim(name, seen_at, None if moved else 0, gentle=dead, patience=5.0 if moved else 60.0)
             if result.kind == meta.WON:
                 return self._won(entry, result)
             if trusted and not await self._is_real(entry):
@@ -462,11 +479,17 @@ class Engine:
         status = await self.claimer.validate(name)
         if status and status not in CLAIMABLE:
             return await self._not_claimable(entry, moved, WHY_NOT.get(status, status), searched=True)
+        if sniping and not known:
+            self.claimer.skip(entry.key)
+        self._set_aside(entry, moved)
+        if not known:       # nothing new if we gave it up ourselves
+            self._announce(entry, why)
+
+    def _set_aside(self, entry, moved):
         entry.state = meta.FREE
         if moved:
             self.book.moved(entry.key)
-        self.book.bury(entry.key, moved)
-        self._announce(entry, why)
+        self.book.bury(entry.key, moved and entry.key not in self.claimer.left)
 
     async def _not_claimable(self, entry, moved, why, searched=False):
         if not searched and not self.book.just_freed(entry.key):
@@ -474,10 +497,7 @@ class Engine:
             if variant:
                 return self._rename(entry, variant)
         first = entry.key not in self.book.dead
-        entry.state = meta.FREE
-        if moved:
-            self.book.moved(entry.key)
-        self.book.bury(entry.key, moved)
+        self._set_aside(entry, moved)
         if first:
             self.log(f"{entry.name} looks free but Meta won't hand it out ({why}). I'll keep retrying it quietly")
 
@@ -494,10 +514,15 @@ class Engine:
         self.claimed += 1
         self.book.revive(entry.key)
         entry.state = meta.TAKEN
-        note = "" if result.verified else " (profile page didn't load, so please double-check)"
-        self.log(f"CLAIMED {entry.name} on {result.account.label}{note}", "available")
-        self.discord.claimed(entry.name, result.account.label, result.verified)
-        self._emit("claimed", name=entry.name, account=result.account.label)
+        self.log(self._report_win(entry.name, result), "available")
+
+    def _report_win(self, name, result):
+        self.discord.claimed(name, result.account.label, result.verified, result.gave_up)
+        self._emit("claimed", name=name, account=result.account.label)
+        text = f"CLAIMED {name} on {result.account.label}"
+        if result.gave_up:
+            text += f", which gave up {result.gave_up} for it"
+        return text + ("" if result.verified else " (profile page didn't load, so please double-check)")
 
     def _announce(self, entry, why):
         last = self._announced.get(entry.key, -1e9)
@@ -523,13 +548,11 @@ class Engine:
 
     async def claim_now(self, name, seconds=0.0, interval=0.1):
         rounds = int(seconds / interval) if seconds else None
-        result = await self.claimer.claim(name, None, rounds, interval if seconds else None, everyone=bool(seconds))
+        result = await self.claimer.claim(name, None, rounds, interval if seconds else None, by_hand=True)
         if result.kind != meta.WON:
             return f"{name}: not claimed ({result.detail})"
         self.claimed += 1
-        self.discord.claimed(name, result.account.label, result.verified)
-        self._emit("claimed", name=name, account=result.account.label)
-        return f"CLAIMED {name} on {result.account.label}"
+        return self._report_win(name, result)
 
     async def self_test(self):
         """Tries everything once without claiming or posting anything. Yields (ok, text) lines."""
@@ -602,7 +625,7 @@ class Engine:
             "false_wins": self.claimer.false_wins if self.claimer else 0,
             "react_ms": shots[len(shots) // 2] if shots else None,
             "accounts": [{"id": a.id, "number": a.number, "name": a.name, "status": self.claimer.status(a),
-                          "enabled": a.enabled, "locked": a.locked, "sniped": a.sniped}
+                          "enabled": a.enabled}
                          for a in self.claimer.accounts] if self.claimer else [],
         }
 

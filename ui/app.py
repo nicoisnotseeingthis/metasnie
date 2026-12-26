@@ -384,7 +384,7 @@ class App(ctk.CTk):
         bar = ctk.CTkFrame(page, fg_color="transparent")
         bar.grid(row=1, column=0, sticky="ew", pady=12)
         bar.grid_columnconfigure(0, weight=1)
-        self.switch(bar, "Never give up a name that is on my list (accounts that hold one are left alone)",
+        self.switch(bar, "Stop claiming with accounts that already have a name from my list",
                     "protect_names").grid(row=0, column=0, sticky="w", padx=4)
         self.button(bar, "Log in again", self.relogin).grid(row=0, column=1)
         self.account_list = ctk.CTkScrollableFrame(page, fg_color=self.c["panel"], corner_radius=10,
@@ -395,7 +395,7 @@ class App(ctk.CTk):
 
     def update_accounts(self):
         accounts = self.snap["accounts"]
-        shape = [(a["id"], a["number"], a["enabled"], a["locked"], a["sniped"]) for a in accounts]
+        shape = [(a["id"], a["number"], a["enabled"]) for a in accounts]
         if shape != self._account_shape:
             self._account_shape = shape
             for child in self.account_list.winfo_children():
@@ -425,18 +425,12 @@ class App(ctk.CTk):
         use = ctk.CTkSwitch(row, text="Use", width=70, font=self.font(), text_color=self.c["text"],
                             fg_color=self.c["line"], progress_color=self.c["accent"], button_color="#ffffff",
                             button_hover_color="#e8e6e7",
-                            command=lambda: self.change_account(a["id"], sniper_enabled=bool(use.get())))
+                            command=lambda: self.change_account(a["id"], sniper_enabled=bool(use.get()), locked=False))
         if a["enabled"]:
             use.select()
         use.grid(row=0, column=3, rowspan=2, padx=(0, 6))
-        if a["sniped"]:
-            free = self.button(row, "Release", lambda: self.release(a))
-        else:
-            free = self.button(row, "Unlock" if a["locked"] else "Lock",
-                               lambda: self.change_account(a["id"], locked=not a["locked"]))
-        free.grid(row=0, column=4, rowspan=2, padx=3)
-        self.button(row, "Test", lambda: self.test_account(a["id"])).grid(row=0, column=5, rowspan=2, padx=3)
-        self.button(row, "Remove", lambda: self.remove_account(a)).grid(row=0, column=6, rowspan=2, padx=(3, 12))
+        self.button(row, "Test", lambda: self.test_account(a["id"])).grid(row=0, column=4, rowspan=2, padx=3)
+        self.button(row, "Remove", lambda: self.remove_account(a)).grid(row=0, column=5, rowspan=2, padx=(3, 12))
         return name, status
 
     def accounts_job(self, change):
@@ -457,11 +451,6 @@ class App(ctk.CTk):
 
     def change_account(self, profile_id, **changes):
         self.accounts_job(lambda store: store.update(profile_id, **changes))
-
-    def release(self, a):
-        if messagebox.askyesno("Release account", f"This account holds {a['sniped']}. If you release it, the next "
-                                                  f"claim replaces that name and {a['sniped']} is lost.\n\nRelease it?"):
-            self.change_account(a["id"], sniped=None, locked=False)
 
     def remove_account(self, a):
         if messagebox.askyesno("Remove account", f"Remove {a['name'] or a['id']} from this tool?"):
@@ -549,7 +538,7 @@ class App(ctk.CTk):
 
     def fill(self, box, path):
         try:
-            with open(path, encoding="utf-8-sig") as f:
+            with open(path, encoding="utf-8-sig", errors="replace") as f:
                 text = f.read()
         except OSError:
             text = ""

@@ -37,8 +37,8 @@ class Backend:
     async def _live(self):
         try:
             await self.engine.open()
-        except (DamagedFile, OSError) as e:
-            self._log(str(e))
+        except Exception as e:
+            self._log(str(e) if isinstance(e, DamagedFile) else f"{type(e).__name__}: {e}")
         self._ready.set()
         while True:
             self._emit("snapshot", **self.engine.snapshot())

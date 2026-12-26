@@ -109,8 +109,10 @@ class Discord:
 
     # ---- messages
 
-    def claimed(self, name, account, verified=True):
+    def claimed(self, name, account, verified=True, gave_up=None):
         fields = [{"name": "Account", "value": f"`{account}`", "inline": True}]
+        if gave_up:
+            fields.append({"name": "Gave up", "value": f"`{gave_up}`", "inline": True})
         if not verified:
             fields.append({"name": "Check", "value": "Meta said yes, but the profile page didn't load to confirm it",
                            "inline": False})

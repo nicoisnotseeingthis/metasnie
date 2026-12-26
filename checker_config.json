@@ -2,7 +2,7 @@
   "selected_list": "lists/text_content.txt",
   "priority_list": "lists/priority.txt",
   "snipe_mode": true,
-  "protect_names": true,
+  "protect_names": false,
   "loop_mode": true,
   "concurrency": 64,
   "max_per_second": 500,

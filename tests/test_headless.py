@@ -95,9 +95,9 @@ class Headless(unittest.IsolatedAsyncioTestCase):
         with open(os.path.join(self.dir, name)) as f:
             return f.read()
 
-    async def begin(self, *args, **env):
+    async def begin(self, *args, script=("headless.py",), **env):
         self.process = await asyncio.create_subprocess_exec(
-            sys.executable, "headless.py", *args, cwd=self.dir, env={**self.env, **env},
+            sys.executable, *script, *args, cwd=self.dir, env={**self.env, **env},
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         self.addAsyncCleanup(self.end)
         self.reader = asyncio.ensure_future(self.read_output())
@@ -134,7 +134,8 @@ class Headless(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.said("asked to stop"))
         self.assertNotIn("**0**", fields["Checks"])
         self.assertGreater(json.loads(self.read("state/stats.json"))["runtime"], 0)
-        self.assertEqual(json.loads(self.read("state/claimed.json")), {"1": "name3"})
+        history = json.loads(self.read("state/history.json"))
+        self.assertEqual((history["held"]["1"][0], set(history["left"])), ("name3", {"mine"}))
         output = "\n".join(self.lines)
         for secret in ("top-secret-token", "/hook"):
             self.assertNotIn(secret, output)
@@ -145,6 +146,14 @@ class Headless(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(self.process.wait(), 15), 0)
         await self.reader
         self.assertTrue(self.said("max runtime reached"))
+
+    async def test_a_run_that_cannot_close_still_ends(self):
+        code = ("import asyncio, headless; headless.TIME_TO_CLOSE = 1; "
+                "headless.Engine.close = lambda self: asyncio.sleep(60); headless.main()")
+        await self.begin(script=("-c", code), MAX_RUNTIME="2")
+        self.assertEqual(await asyncio.wait_for(self.process.wait(), 15), 1)
+        await self.reader
+        self.assertTrue(self.said("max runtime reached") and self.said("closing took too long"), "\n".join(self.lines))
 
     async def test_check_mode_reads_only(self):
         await self.begin("--check")

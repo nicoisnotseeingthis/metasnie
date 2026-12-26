@@ -3,6 +3,7 @@ import asyncio
 import os
 import signal
 import sys
+import threading
 import time
 
 from core import config, report
@@ -16,10 +17,16 @@ except ImportError:
 
 STATUS_EVERY = 30
 SAVE_EVERY = 60
+TIME_TO_CLOSE = 600
 
 
 def say(text, tag="info"):
     print(f"[{time.strftime('%H:%M:%S')}] [{tag}] {text}", flush=True)
+
+
+def leave_anyway():
+    say("closing took too long, leaving anyway", "warn")
+    os._exit(1)
 
 
 def write_creds():
@@ -188,6 +195,11 @@ def main():
         stream.reconfigure(errors="replace")
     parser = argparse.ArgumentParser(description="Watches the name list without a window.")
     parser.add_argument("--check", action="store_true", help="test logins, connection and webhook, then exit")
+    limit = int(os.environ.get("MAX_RUNTIME") or 0)
+    if limit:       # the next run on GitHub can't start before this one has ended
+        timer = threading.Timer(limit + TIME_TO_CLOSE, leave_anyway)
+        timer.daemon = True
+        timer.start()
     try:
         return run(check() if parser.parse_args().check else Runner().run())
     except DamagedFile as e:

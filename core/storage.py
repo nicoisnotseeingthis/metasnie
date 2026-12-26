@@ -6,7 +6,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _lock = threading.RLock()
-_not_a_name = re.compile(r"[\s#<>=/\\?%|]")
+_not_a_name = re.compile(r"[\s#<>=/\\?%|\ufffd]")
 
 
 class DamagedFile(Exception):
@@ -22,7 +22,7 @@ def write_text(path, text, private=False):
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         tmp = f"{path}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600 if private else 0o644)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
@@ -52,7 +52,7 @@ def read_json(path, default):
 
 def read_names(path):
     try:
-        with open(path, encoding="utf-8-sig") as f:
+        with open(path, encoding="utf-8-sig", errors="replace") as f:
             rows = [line.strip() for line in f]
     except FileNotFoundError:
         return []
@@ -66,7 +66,7 @@ def read_names(path):
 
 def rename_in_list(path, old, new):
     with _lock:
-        with open(path, encoding="utf-8-sig") as f:
+        with open(path, encoding="utf-8-sig", errors="surrogateescape") as f:
             rows = [line.rstrip("\r\n") for line in f]
         write_text(path, "\n".join(new if r.strip() == old else r for r in rows) + "\n")
 
@@ -77,31 +77,31 @@ class Accounts:
 
     def __init__(self, path=None):
         self.path = path or path_of("creds", "creds.json")
-        # GitHub rebuilds creds.json from a secret on every run, so claimed names are also remembered here.
-        self.claimed_path = os.path.join(os.path.dirname(path), "claimed.json") if path else path_of("state", "claimed.json")
+        # Not part of creds.json, because GitHub rebuilds that from a secret on every run.
+        self.history_path = os.path.join(os.path.dirname(path), "history.json") if path else path_of("state", "history.json")
 
-    def _claimed(self):
+    def history(self):
+        """Which name each account has since when, and when our accounts let go of other names."""
         try:
-            return read_json(self.claimed_path, {})
-        except DamagedFile:
-            return {}
+            data = read_json(self.history_path, {})
+            return {i: (str(name), int(since)) for i, (name, since) in data["held"].items()}, dict(data["left"])
+        except (DamagedFile, AttributeError, KeyError, TypeError, ValueError):
+            return {}, {}
 
-    def _remember(self, profile_id, name):
-        claimed = self._claimed()
-        if claimed.get(profile_id) != name:
-            claimed.pop(profile_id, None)
-            write_json(self.claimed_path, {**claimed, profile_id: name} if name else claimed)
+    def save_history(self, held, left):
+        write_json(self.history_path, {"held": held, "left": dict(sorted(left.items(), key=lambda row: row[1])[-200:])})
 
     def load(self):
         data = read_json(self.path, [])
         if not isinstance(data, list):
             raise DamagedFile("creds.json must be a list of accounts")
-        rows, claimed = [], self._claimed()
+        rows = []
         for row in data:
             if isinstance(row, dict) and row.get("PROFILE_ID") and row.get("fs"):
                 row = {**self.FIELDS, **row, "PROFILE_ID": str(row["PROFILE_ID"]).strip(), "fs": str(row["fs"]).strip()}
-                if row["sniped"] in (None, "", "null"):
-                    row["sniped"] = claimed.get(row["PROFILE_ID"])
+                if row["sniped"] in ("", "null"):
+                    row["sniped"] = None
+                row["locked"] = bool(row["locked"]) and not row["sniped"]   # older versions locked an account after every claim
                 rows.append(row)
         return rows
 
@@ -118,7 +118,6 @@ class Accounts:
     def remove(self, profile_id):
         with _lock:
             self.save([r for r in self.load() if r["PROFILE_ID"] != profile_id])
-            self._remember(profile_id, None)
 
     def update(self, profile_id, **fields):
         with _lock:
@@ -126,6 +125,4 @@ class Accounts:
             for r in rows:
                 if r["PROFILE_ID"] == profile_id:
                     r.update(fields)
-            if "sniped" in fields:
-                self._remember(profile_id, fields["sniped"])
             self.save(rows)

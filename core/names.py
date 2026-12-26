@@ -15,13 +15,14 @@ RETRY_MOVED = (2, 4, 8, 15, 30, 60, 120, 300, 900, 1800, 3600, 3 * 3600, 6 * 360
 
 
 class Entry:
-    __slots__ = ("name", "key", "path", "busy", "last", "state", "seen_taken")
+    __slots__ = ("name", "key", "path", "busy", "last", "state", "seen_taken", "turn")
 
     def __init__(self, name):
         self.key = name.lower()
         self.busy = False
         self.last = -1e9
         self.state = None
+        self.turn = 0
         self.seen_taken = -1e9
         self.rename(name)
 
@@ -176,6 +177,18 @@ class NameBook:
     def due(self, key):
         d = self.dead.get(key)
         return d is None or self.wall() >= d["next"]
+
+    def spelling(self, entry):
+        """While a dead name waits for its next try, see if somebody took it in other capitals."""
+        if self.due(entry.key):
+            return entry.name
+        entry.turn = (entry.turn + 1) % 4
+        return (entry.name, entry.key, entry.key.capitalize(), entry.key.upper())[entry.turn]
+
+    def try_soon(self, entry):
+        if entry.key in self.dead:
+            self.dead[entry.key].update(next=0, moving=False)
+            entry.last = -1e9
 
     def rename(self, entry, new):
         old = entry.name

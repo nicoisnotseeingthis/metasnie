@@ -10,19 +10,32 @@ from .storage import Accounts, DamagedFile
 
 REFRESH_EVERY = 240
 WARM_EVERY = 15
-GRACE = 600
-VERIFY_DELAYS = (0.2, 0.4, 0.8, 1.5, 3.0)
-VERIFY_LONGER = (6.0, 12.0, 30.0)
+REST = 180                  # how long an account keeps a fresh name before the next one may replace it
+HANDS_OFF = 600             # how long nobody touches a name that one of our accounts let go of
+LAST_IN_LINE = 6 * 3600
+VERIFY_DELAYS = (0.2, 0.4, 0.8, 1.5, 3.0, 6.0)
 NO_ACCOUNT = "no account"
 
-Result = collections.namedtuple("Result", "kind detail account verified", defaults=(None, True))
+
+async def wait_until(event, seconds):
+    """Before Python 3.12 asyncio.wait_for can swallow a cancel, and then the tool would never stop."""
+    timer = asyncio.get_running_loop().call_later(seconds, event.set)
+    try:
+        await event.wait()
+    finally:
+        timer.cancel()
+
+
+Result = collections.namedtuple("Result", "kind detail account verified gave_up", defaults=(None, True, None))
 
 
 class Account:
     def __init__(self, number, row):
         self.number = number
         self.id, self.fs = row["PROFILE_ID"], row["fs"]
-        self.name = None
+        self.name, self.since = row["username"], 0
+        self.name_is_sure = False
+        self.before = None              # the old name while a win is being checked
         self.apply(row)
         self.session = None
         self.tokens = None
@@ -30,14 +43,14 @@ class Account:
         self.login_ok = None
         self.cool_until = 0.0
         self.strikes = 0
+        self.last_in_line_until = 0.0
         self.in_flight = 0
         self.last_shot = 0.0
         self.target = None
 
     def apply(self, row):
-        self.enabled, self.locked = bool(row["sniper_enabled"]), bool(row["locked"])
-        self.sniped = row["sniped"] or None
-        self.name = self.name or row["username"]
+        self.enabled = bool(row["sniper_enabled"]) and not row["locked"]
+        self.sniped = row["sniped"]
 
     @property
     def label(self):
@@ -50,7 +63,8 @@ class Claimer:
         self.store = store or Accounts()
         self.ssl = ssl
         self.accounts = []
-        self.grace = {}
+        self.held, self.left = self.store.history()
+        self.fakes = {}
         self.shots = self.cooldowns = self.false_wins = 0
         self.first_shot_ms = collections.deque(maxlen=500)
         self._idle = None
@@ -96,6 +110,8 @@ class Claimer:
             else:
                 acc = Account(number, row)
                 acc.session = self._session(acc)
+                if acc.id in self.held:
+                    (acc.name, acc.since), acc.name_is_sure = self.held[acc.id], True
                 new.append(acc)
             fresh.append(acc)
         self.accounts = fresh
@@ -107,7 +123,7 @@ class Claimer:
             ready = sum(a.login_ok is True for a in new)
             self._log(f"{ready}/{len(new)} accounts logged in", "info" if ready == len(new) else "warn")
             for acc in new:
-                if acc.login_ok and (why := self.blocker(acc)):
+                if acc.login_ok and (why := self._excluded(acc)):
                     self._log(f"{acc.label}: {why}, so it won't be used to claim", "warn")
         self.emit("accounts")
 
@@ -168,42 +184,90 @@ class Claimer:
         return meta.parse_image(await self._fetch(meta.profile_url(name) + "?locale=en_US"))
 
     async def _refresh_name(self, acc):
+        had = acc.name
         name = await self.profile_name(acc.id)
-        if name and name != acc.name and acc.target is None:
-            self._set_name(acc, name)
-
-    def _set_name(self, acc, name):
-        if acc.name and acc.name.lower() != name.lower():
-            self.grace[acc.name.lower()] = time.time() + GRACE
+        if not name or acc.target is not None or acc.name != had or (name == had and acc.name_is_sure):
+            return
         acc.name = name
-        changes = {"username": name}
+        if acc.name_is_sure:
+            self._got_name(acc, had)
+        else:       # the name in creds.json can be old, so this is not a change
+            acc.name_is_sure, acc.since = True, int(time.time()) - REST
+            self._save_history(acc)
         if acc.sniped and acc.sniped.lower() != name.lower():
-            acc.sniped, acc.locked = None, False
-            changes.update(sniped=None, locked=False)
-            self._log(f"{acc.label}: no longer holds the claimed name, back in use")
-        self._save(acc, **changes)
+            acc.sniped = None
+        self._save(acc)
 
-    def _save(self, acc, **changes):
+    def _got_name(self, acc, old):
+        """Names we let go of are left alone, or our accounts would take each other's old names in circles."""
+        now, new, old = int(time.time()), acc.name.lower(), (old or "").lower()
+        if new != old:
+            acc.since = now
+            if old:
+                self.left[old] = now
+            self.left.pop(new, None)
+        self._save_history(acc)
+
+    def _save_history(self, acc=None):
+        if acc:
+            self.held[acc.id] = (acc.name, acc.since)
         try:
-            self.store.update(acc.id, **changes)
+            self.store.save_history(self.held, self.left)
+        except OSError as e:
+            self._log(f"could not save which names were given up: {e}", "warn")
+
+    def _save(self, acc):
+        try:
+            self.store.update(acc.id, username=acc.name, sniped=acc.sniped)
         except (OSError, DamagedFile) as e:
             self._log(f"could not update creds.json: {e}", "err")
         self.emit("accounts")
 
     def own_names(self):
-        now = time.time()
-        self.grace = {k: t for k, t in self.grace.items() if t > now}
-        return {a.name.lower() for a in self.accounts if a.name} | set(self.grace)
+        """Names our accounts have, or let go of a moment ago. That leaves time to move one by hand."""
+        recent = time.time() - HANDS_OFF
+        return ({name.lower() for a in self.accounts for name in (a.name, a.before) if name}
+                | {key for key, at in self.left.items() if at > recent})
 
-    def blocker(self, acc):
+    def seen_taken(self, key):
+        """Somebody else took a name we let go of, so the next time it's free is a new chance."""
+        self.fakes.pop(key, None)
+        if key in self.left and key not in self.own_names():
+            del self.left[key]
+            self._save_history()
+
+    def skip(self, key):
+        """When a name is free while every account only just got another one, those are not given up for it later."""
+        able = [a for a in self.accounts if a.tokens and not self._excluded(a)]
+        if able and all(self._just_won(a) for a in able):
+            self.left[key] = int(time.time())
+            self._save_history()
+
+    def holds(self, acc):
+        """The account's name, if it's worth keeping: it is on the list or was claimed earlier."""
+        key = (acc.name or "").lower()
+        return acc.name if key and (key in self.wanted() or key == (acc.sniped or "").lower()) else None
+
+    def _is_spare(self, acc):
+        return bool(acc.name) and not self.holds(acc)
+
+    def _held_since(self, acc):
+        return -1 if self._is_spare(acc) else acc.since
+
+    def _just_won(self, acc):
+        """Names that drop together must not push each other out of the same account."""
+        return acc.before is not None or time.time() - self._held_since(acc) < REST
+
+    def _excluded(self, acc):
         if not acc.enabled:
             return "switched off"
-        if acc.sniped:
-            return f"holds {acc.sniped}"
-        if acc.locked:
-            return "locked"
-        if self.cfg.get("protect_names", True) and acc.name and acc.name.lower() in self.wanted():
-            return f"holds {acc.name}"
+        if self.cfg.get("protect_names") and self.holds(acc):
+            return f"holds {self.holds(acc)}"
+
+    def blocker(self, acc):
+        why = self._excluded(acc)
+        if why:
+            return why
         if acc.login_ok is False:
             return "login expired"
         if not acc.tokens:
@@ -213,10 +277,20 @@ class Claimer:
 
     def status(self, acc):
         why = self.blocker(acc)
-        return f"{why}, login expired" if acc.login_ok is False and why != "login expired" else why or "ready"
+        if acc.login_ok is False and why != "login expired":
+            return f"{why}, login expired"
+        return why or ("ready, but its last claim didn't work" if self._last_in_line(acc) else "ready")
 
     def ready(self):
         return [a for a in self.accounts if self.blocker(a) is None]
+
+    def _last_in_line(self, acc):
+        return acc.last_in_line_until > time.monotonic()
+
+    def _move_back(self, acc):
+        if not self._last_in_line(acc):
+            self._log(f"{acc.label}: Meta didn't let this account change its name, so the others go first for a while", "warn")
+        acc.last_in_line_until = time.monotonic() + LAST_IN_LINE
 
     async def _upkeep(self):
         due = {}
@@ -265,63 +339,95 @@ class Claimer:
                 self._idle.set()
         return acc, kind, detail
 
-    async def _take_idle(self, key, gentle, patience=5.0):
-        """An account may only chase one name at a time: winning a second one would throw the first away."""
+    def _candidates(self, key, by_hand):
+        ready = [a for a in self.ready() if (a.name or "").lower() != key]
+        if by_hand:
+            return ready
+        return [a for a in ready if not self._just_won(a) and (key not in self.left or self._is_spare(a))]
+
+    def _pick(self, key, by_hand):
+        """Spare accounts go first, then the one that has had its name the longest.
+        Each chases one name at a time, because a second win would replace the first."""
+        idle = [a for a in self._candidates(key, by_hand) if a.target is None and not a.in_flight]
+        faked = self.fakes.get(key, ())
+        best = min(idle, key=lambda a: (a.id in faked, self._last_in_line(a), self._held_since(a), a.last_shot), default=None)
+        if best:
+            best.target = key
+        return best
+
+    async def _wait_for_one(self, key, by_hand, patience):
         deadline = time.monotonic() + patience
         while True:
-            ready = self.ready()
-            idle = [a for a in ready if a.target is None and not a.in_flight]
-            left = deadline - time.monotonic()
-            if idle or not ready or left <= 0:
-                if gentle:
-                    idle = sorted(idle, key=lambda a: a.last_shot)[:1]
-                for acc in idle:
-                    acc.target = key
-                return idle
+            acc, left = self._pick(key, by_hand), deadline - time.monotonic()
+            if acc or left <= 0 or not self._candidates(key, by_hand):
+                return acc
             self._idle.clear()
-            try:
-                await asyncio.wait_for(self._idle.wait(), left)
-            except asyncio.TimeoutError:
-                pass
+            await wait_until(self._idle, left)
 
-    def _why_nobody(self):
-        if not self.accounts:
-            return "no accounts added"
-        return "; ".join(f"{a.label}: {self.blocker(a) or f'busy with {a.target}'}" for a in self.accounts)
+    def _why_nobody(self, key):
+        def why(a):
+            if (a.name or "").lower() == key:
+                return "already has it"
+            return self.blocker(a) or (f"busy with {a.target}" if a.target and a.before is None else "got this name just now")
+        return "; ".join(f"{a.label}: {why(a)}" for a in self.accounts) or "no accounts added"
 
-    async def claim(self, name, seen_at=None, rounds=None, interval=None, everyone=False, gentle=False):
-        accs = await self._take_idle(name.lower(), gentle)
-        if not accs:
-            return Result(NO_ACCOUNT, self._why_nobody())
+    async def claim(self, name, seen_at=None, rounds=None, interval=None, gentle=False, by_hand=False, patience=5.0):
+        key = name.lower()
+        first = await self._wait_for_one(key, by_hand, patience)
+        if not first:
+            return Result(NO_ACCOUNT, self._why_nobody(key))
+        used = [first]
         try:
-            burst = 1 if gentle else self.cfg["snipe_burst"]
-            acc, kind, detail = await self._volley(accs, name, seen_at, burst, rounds, interval, everyone)
+            acc, kind, detail, doubted = await self._volley(name, used, seen_at, 1 if gentle else self.cfg["snipe_burst"],
+                                                            self.cfg["snipe_rounds"] if rounds is None else rounds,
+                                                            interval or self.cfg["snipe_interval"], by_hand)
             if kind != meta.WON:
                 return Result(kind, detail, acc)
-            return await self._settle(acc, name)
+            self._let_go([a for a in used if a is not acc])
+            used = [acc]
+            result = await self._settle(acc, name)
+            if result.kind == meta.WON:     # so it wasn't the name when others failed on it a moment ago
+                recent = {i for i, at in self.fakes.pop(key, {}).items() if time.monotonic() - at < 600}
+                for a in self.accounts:
+                    if a is not acc and (a in doubted or a.id in recent):
+                        self._move_back(a)
+            return result
         finally:
-            for acc in accs:
-                acc.target = None
-            self._idle.set()
+            self._let_go(used)
 
-    async def _volley(self, accs, name, seen_at, burst, rounds, interval, everyone):
-        rounds = self.cfg["snipe_rounds"] if rounds is None else rounds
-        interval = interval or self.cfg["snipe_interval"]
-        pending, told = set(), set()
+    def _let_go(self, accs):
+        for acc in accs:
+            acc.target = None
+        self._idle.set()
+
+    async def _volley(self, name, used, seen_at, burst, rounds, interval, by_hand):
+        """One account fires. Another one joins if that account has a problem, and once if the name was refused,
+        because that can be about the account too."""
+        pending, usable, errors = set(), [], collections.Counter()
+        refused, doubted = [], []
         best = (None, meta.ERROR, "no answer")
 
         def shoot(acc, seen=None):
             acc.in_flight += 1
             pending.add(self._spawn(self._shot(acc, name, seen)))
 
-        for n in range(burst):
-            for i, acc in enumerate(accs):
-                shoot(acc, seen_at if n == i == 0 else None)
+        def join(acc, seen=None):
+            if acc not in used:
+                used.append(acc)
+            usable.append(acc)
+            for n in range(burst):
+                shoot(acc, None if n else seen)
 
-        usable, turn = list(accs), 0
-        next_at = time.monotonic() + interval
-        while pending or (rounds > 0 and usable):
-            more = rounds > 0 and usable
+        join(used[0], seen_at)
+        next_at, turn = time.monotonic() + interval, 0
+        while True:
+            more = rounds > 0 and bool(usable)
+            if not pending and not more:
+                other = self._pick(name.lower(), by_hand) if len(refused) == 1 and not doubted else None
+                if not other:
+                    return *best, ()
+                doubted = refused[:]
+                join(other)
             gap = max(0.0, next_at - time.monotonic()) if more else None
             if pending:
                 done, _ = await asyncio.wait(pending, timeout=gap, return_when=asyncio.FIRST_COMPLETED)
@@ -331,30 +437,36 @@ class Claimer:
             for task in done:
                 acc, kind, detail = task.result()
                 if kind == meta.WON:
-                    return acc, kind, detail
-                if kind in (meta.COOLDOWN, meta.LOGIN) and acc in usable:
-                    usable.remove(acc)
-                    self._rest(acc, kind)
-                elif kind == meta.REJECTED:
-                    acc.strikes = 0
+                    return acc, kind, detail, doubted
+                if kind == meta.REJECTED:
+                    acc.strikes = errors[acc] = 0
+                    if acc not in refused:
+                        refused.append(acc)
+                else:
+                    errors[acc] += 1
+                    if errors[acc] == 1:
+                        self._log(f"{acc.label}: {detail}", "err")
+                    if kind == meta.ERROR:
+                        if errors[acc] < 3 and rounds <= 0:
+                            shoot(acc)
+                    elif acc in usable:
+                        usable.remove(acc)
+                        self._cool_down(acc, kind)
                 if kind == meta.REJECTED or best[0] is None:
                     best = (acc, kind, detail)
-                if kind != meta.REJECTED and acc.number not in told:
-                    told.add(acc.number)
-                    self._log(f"{acc.label}: {detail}", "err")
-            if more and time.monotonic() >= next_at:
+            if all(errors[a] >= max(2, burst) for a in usable) and (other := self._pick(name.lower(), by_hand)):
+                join(other)
+            if more and usable and time.monotonic() >= next_at:
                 rounds -= 1
                 next_at = max(next_at + interval, time.monotonic())
-                for _ in range(len(usable)):
-                    acc = usable[turn % len(usable)]
+                for _ in usable:
                     turn += 1
+                    acc = usable[turn % len(usable)]
                     if acc.in_flight < 4:
                         shoot(acc)
-                        if not everyone:
-                            break
-        return best
+                        break
 
-    def _rest(self, acc, kind):
+    def _cool_down(self, acc, kind):
         if kind == meta.LOGIN:
             acc.tokens = None
             return
@@ -363,27 +475,28 @@ class Claimer:
         acc.cool_until = time.monotonic() + min(3600, 90 * 2 ** (acc.strikes - 1))
 
     async def _settle(self, acc, name):
-        """Lock the account right away, then use the profile page as proof that the name really arrived."""
-        acc.strikes = 0
-        acc.name, acc.sniped, acc.locked = name, name, True
-        self._save(acc, username=name, sniped=name, locked=True)
+        """Use the profile page as proof that the name really arrived."""
+        gave_up = self.holds(acc)
+        acc.before, acc.name, acc.strikes = acc.name or "", name, 0
         shown = None
         try:
-            for delay in (*VERIFY_DELAYS, *VERIFY_LONGER):
-                if delay in VERIFY_LONGER and not shown:
-                    break
+            for delay in VERIFY_DELAYS:
                 await asyncio.sleep(delay)
                 shown = await self.profile_name(acc.id) or shown
                 if shown and shown.lower() == name.lower():
-                    return Result(meta.WON, "", acc)
+                    break
         except asyncio.CancelledError:
-            return Result(meta.WON, "", acc, False)
-        if not shown:
-            return Result(meta.WON, "", acc, False)
-        self.false_wins += 1
-        acc.name, acc.sniped, acc.locked = shown, None, False
-        self._save(acc, username=shown, sniped=None, locked=False)
-        return Result(meta.REJECTED, f"Meta said ok, but account {acc.number} still shows {shown}", acc)
+            shown = None
+        old, acc.before = acc.before, None
+        if shown and shown.lower() != name.lower():
+            self.false_wins += 1
+            acc.name = shown
+            self.fakes.setdefault(name.lower(), {})[acc.id] = time.monotonic()
+            return Result(meta.REJECTED, f"Meta said ok, but account {acc.number} still shows {shown}", acc)
+        acc.sniped, acc.name_is_sure, acc.last_in_line_until = name, True, 0.0
+        self._got_name(acc, old)
+        self._save(acc)
+        return Result(meta.WON, "", acc, bool(shown), gave_up)
 
     async def validate(self, name):
         """Ask Meta's own name check. None means no logged-in account could ask."""

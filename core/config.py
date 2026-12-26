@@ -13,7 +13,7 @@ DEFAULTS = {
     "timeout_connect": 3.0,
     "loop_mode": True,
     "snipe_mode": False,
-    "protect_names": True,
+    "protect_names": False,
     "snipe_burst": 3,
     "snipe_rounds": 12,
     "snipe_interval": 0.05,
