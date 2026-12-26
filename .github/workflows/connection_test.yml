@@ -1,4 +1,4 @@
-# Temporary. Checks 133 names once to see where the time of a check goes. Uses no accounts, secrets or Discord.
+# Temporary. Races the live version against the new one for 40 seconds. Uses no accounts, secrets, claims or Discord.
 name: connection test
 
 on:
@@ -15,83 +15,53 @@ jobs:
     timeout-minutes: 5
     strategy:
       matrix:
-        machine: [1, 2, 3]
+        machine: [1, 2]
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: live
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - run: pip install -q -r requirements.txt
-      - name: Where the time of a check goes
+      - name: Live version against new version
         run: |
-          python - <<'PY'
-          import asyncio, os, random, re, statistics as st, time
-          import aiohappyeyeballs, uvloop
-          from core import engine, lines, meta
+          cat > ab.py <<'PY'
+          import asyncio, os, sys, tempfile, time
 
-          HOST = os.environ.get("TEST_HOST", meta.HORIZON)
-          QUALITY = re.compile(rb"\r\nx-fb-connection-quality:[ \t]*([^\r\n]*)", re.I)
-
-
-          class Line(lines.Line):
-              parts = 0
-
-              def data_received(self, data):
-                  self.parts += 1
-                  super().data_received(data)
+          sys.path.insert(0, sys.argv[1])
+          import uvloop
+          from core import config, engine, storage
 
 
-          class Pool(lines.Lines):
-              async def _open(self):
-                  sock = await aiohappyeyeballs.start_connection(await self._where(), happy_eyeballs_delay=0.25, interleave=1)
-                  _, line = await asyncio.get_running_loop().create_connection(Line, sock=sock, ssl=self.tls, server_hostname=self.host if self.tls else None)
-                  line.sock, line.at = sock, sock.getpeername()[0]
-                  return line
-
-
-          async def measure(kind, names, out):
-              pool = Pool(HOST, meta.CHECK_HEADERS, engine.tls_context() if HOST.startswith("https") else None, 5)
-              heads, keep = [], pool._keep_cookies
-              pool._keep_cookies = lambda head: (heads.append(head), keep(head))
-              line = None
-              for i, name in enumerate(names):
-                  start, dialed = time.perf_counter(), 0.0
-                  if line is None:
-                      line = await pool.dial()
-                      dialed = (time.perf_counter() - start) * 1000
-                  line.parts, asked = 0, time.perf_counter()
-                  try:
-                      code, _ = await pool.ask(line, meta.profile_path(name).encode(), 5)
-                  except (OSError, asyncio.TimeoutError) as e:
-                      print(kind, type(e).__name__, e)
-                      line = None
-                      continue
-                  took, q = (time.perf_counter() - asked) * 1000, QUALITY.search(heads[-1])
-                  q = q[1].decode() if q else ""
-                  at_meta, queued = (float(m[1]) if (m := re.search(k + r"=(\d+)", q)) else 0.0 for k in ("uplat", "ullat"))
-                  out.append(dict(kind=kind, i=i, dialed=dialed, took=took, meta=at_meta, queued=queued, parts=line.parts, size=len(heads[-1]), code=code, at=line.at, q=q))
-                  if kind is None:
-                      pool.take(), pool.drop(line)
-                      line = None
-                  else:
-                      await asyncio.sleep(kind)
-                      line = pool.take()
-              pool.close()
+          def only_count(self, entry, taken, now):
+              if taken:
+                  entry.state = engine.meta.TAKEN
 
 
           async def main():
-              names = [n.strip() for n in open("lists/text_content.txt", encoding="utf-8", errors="replace") if n.strip()]
-              names, out = random.sample(names, 133), []
-              kinds = (None, 0, 0.05, 0.1, 0.15, 0.25, 0.4)
-              await asyncio.gather(*(measure(k, names[i::7], out) for i, k in enumerate(kinds)))
-              for k in kinds:
-                  rows = [r for r in out if r["kind"] == k and r["i"] > 1]
-                  slow = sorted(r["dialed"] + r["took"] for r in rows)[int(len(rows) * 0.85)]
-                  mid = lambda f: st.median(f(r) for r in rows)
-                  name = "new each time" if k is None else f"rested {k * 1000:.0f}ms"
-                  print(f"{name:<14} {len(rows)} checks | whole check {mid(lambda r: r['dialed'] + r['took']):.0f}ms, slow ones {slow:.0f}ms | connecting {mid(lambda r: r['dialed']):.0f}ms | "
-                        f"at Meta {mid(lambda r: r['meta']):.0f}ms | of that waiting {mid(lambda r: r['queued']):.0f}ms (most {max(r['queued'] for r in rows):.0f}ms)")
+              engine.Engine._judge = only_count       # free names are ignored: this is only about speed
+              d, seconds = tempfile.mkdtemp(), float(sys.argv[2])
+              cfg = config.tidy({**config.DEFAULTS, "selected_list": "lists/text_content.txt", "priority_list": "", "snipe_mode": False, "webhook_enabled": False})
+              e = engine.Engine(cfg, lambda k, **i: print("   ", i["text"]) if k == "log" and i.get("tag") in ("warn", "err") else None,
+                                storage.Accounts(d + "/creds.json"), d + "/memory.json")
+              await e.open()
+              await e.start()
+              e.speed.slots = e.speed.ceiling        # skip the slow start
+              await asyncio.sleep(4)
+              e.latencies.clear()
+              checks, lost, start, busy = e.checks, e.lost, time.perf_counter(), []
+              while time.perf_counter() - start < seconds - 4:
+                  await asyncio.sleep(0.05)
+                  busy.append(e._in_flight)
+              took, s = time.perf_counter() - start, e.snapshot()
+              print(f"{sys.argv[3]:<13} {(e.checks - checks) / took:.0f} checks/s | half of them within {s['p50']:.0f}ms, 95% within {s['p95']:.0f}ms | "
+                    f"{sum(busy) / len(busy):.0f} at a time | {s['lines']} connections open, {s['opened']} opened | {e.lost - lost} lost", flush=True)
+              await e.close()
 
           uvloop.install()
           asyncio.run(main())
           PY
+          for turn in 1 2; do python ab.py live 10 "live version"; python ab.py . 10 "new version"; done

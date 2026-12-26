@@ -10,13 +10,14 @@ import aiohttp
 from . import config, meta
 from .claims import Claimer, wait_until
 from .discord import Discord
-from .lines import Lines
+from .lines import BREATHER, Lines
 from .names import NameBook
 from .speed import BLOCKED, LIMITED, OPEN, Speed
 from .storage import DamagedFile
 
 ANNOUNCE_AGAIN = 12 * 3600
 CARRY_ON_AFTER = 5
+EXTRA_DIALS = 8
 UNCONFIRMED_PER_MINUTE = 6
 CLAIMABLE = ("SUCCESS", "OK_GENERIC")
 WHY_NOT = {"ERROR_COLLISION": "taken", "ERROR_INVALID": "not a valid name", "ERROR_RESERVED": "reserved by Meta"}
@@ -252,8 +253,7 @@ class Engine:
                 return
             line = None
             if not self._proxies:
-                line = self.lines.take()
-                wait = 0.0 if line else self.dial.wait(now, self._dialing)
+                line, wait = self._pick_line(now)
                 if wait != 0.0:     # no free line and no new one allowed yet
                     if self.dial.mode == LIMITED:
                         self._starved_at = now
@@ -263,7 +263,7 @@ class Engine:
             entry = self.book.next(now)
             if entry is None:
                 if line:
-                    self.lines.give_back(line)
+                    self.lines.give_back(line, used=False)
                 await asyncio.sleep(0.05)
                 continue
             speed.started(now)
@@ -272,6 +272,14 @@ class Engine:
             if not line:
                 self._dialing += 1
             self._spawn(self._check(entry, line), self._checks)
+
+    def _pick_line(self, now):
+        """A line that had a breather, or else a few new ones, or else a tired one. Without any, says how long to wait."""
+        line = self.lines.take(BREATHER)
+        wait = 0.0 if line else self.dial.wait(now, self._dialing)
+        if not line and (wait != 0.0 or self._dialing >= EXTRA_DIALS):
+            line = self.lines.take()
+        return line, 0.0 if line else wait
 
     async def _head(self, path, name, line=None):
         if self._proxies:
@@ -592,6 +600,7 @@ class Engine:
                     took.append((time.perf_counter() - start) * 1000)
                 except (aiohttp.ClientError, asyncio.TimeoutError, OSError, NoLine):
                     pass
+                await asyncio.sleep(BREATHER)
             text = f"{right} of {len(tests)} test checks gave the expected answer"
             yield right >= 0.7 * len(tests), text + (f", {sorted(took)[len(took) // 2]:.0f}ms each" if took else "")
             if took and not self._proxies:

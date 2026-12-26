@@ -22,7 +22,8 @@ def duration(seconds):
 
 
 def status_line(snap):
-    parts = [f"{snap['per_second']:.0f} checks/s", f"whole list every {duration(snap['pass_seconds'])}"]
+    parts = [f"{snap['per_second']:.0f} checks/s" + (f" of {snap['p50']:.0f}ms" if snap.get("p50") else ""),
+             f"whole list every {duration(snap['pass_seconds'])}"]
     if snap["hot"]:
         parts.append(f"{snap['hot']} active names every {duration(snap['hot_seconds'])}")
     parts += ["paused" if snap["paused"] else snap["mode"],
