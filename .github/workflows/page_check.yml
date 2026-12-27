@@ -1,0 +1,52 @@
+# Temporary. Compares the quick check with the whole page for some names, slowly. Uses no accounts, secrets or Discord.
+name: page check
+
+on:
+  push:
+    branches: [claude/gifted-ptolemy-vb1ram]
+    paths: ['.github/workflows/page_check.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -r requirements.txt
+      - run: |
+          python - <<'PY'
+          import asyncio, collections, random, re, time, aiohttp
+          from core import meta
+          from core.engine import nobody
+          names = open("lists/text_content.txt").read().split()
+          special = ["entry", "Entry", "ENTRY", "nico", "akin", "Aiden", "Butter", nobody(), nobody(), nobody()]
+          many = [n for n in random.sample(names, 100) if n not in special]
+          EDGE = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0", "Accept-Language": "en-US,en;q=0.9"}
+          async def main():
+              seen = collections.Counter()
+              async with aiohttp.ClientSession() as s:
+                  async def ask(how, name, headers):
+                      async with s.request(how, meta.profile_url(name), headers=headers, allow_redirects=False) as r:
+                          text = await r.text(errors="replace")
+                          title = re.search(r"<title[^>]*>(.*?)</title>", text, re.S)
+                          return r.status, r.headers.get("Location", ""), meta.parse_username(text), title and title[1][:70], len(text)
+                  for name in special + many:
+                      start = time.time()
+                      quick = await ask("HEAD", name, meta.CHECK_HEADERS)
+                      page = await ask("GET", name, meta.CHECK_HEADERS)
+                      kind = meta.parse_status(quick[0], quick[1], name)
+                      match = "same name on page" if (page[2] or "").lower() == name.lower() else f"page shows {page[2]!r}"
+                      seen[kind, page[0], match if "same" in match else "page shows nothing or another name"] += 1
+                      if name in special or "same" not in match:
+                          edge = await ask("GET", name, EDGE)
+                          print(name, "| quick", quick[0], quick[1], kind, "| page", page[0], page[1], match, page[3], page[4], "| like Edge", edge[0], edge[1], edge[2], edge[3], edge[4], flush=True)
+                      await asyncio.sleep(max(0, 0.4 - (time.time() - start)))
+              for k, v in seen.items(): print("TOTAL", v, k)
+          asyncio.run(main())
+          PY
