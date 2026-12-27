@@ -48,7 +48,7 @@ class Account:
         self.strikes = 0
         self.last_in_line_until = 0.0
         self.in_flight = 0
-        self.last_shot = 0.0
+        self.last_shot = self.last_asked = 0.0
         self.target = None
 
     def apply(self, row):
@@ -549,7 +549,8 @@ class Claimer:
     async def validate(self, name):
         """Ask Meta's own name check. None means no logged-in account could ask."""
         now = time.monotonic()
-        for acc in sorted((a for a in self.accounts if a.tokens), key=lambda a: a.cool_until > now):
+        for acc in sorted((a for a in self.accounts if a.tokens), key=lambda a: (a.cool_until > now, a.last_asked)):
+            acc.last_asked = now
             body = meta.gql_form(acc.tokens, meta.VALIDATE_OP, acc.id) + meta.validate_variables(acc.id, name)
             start = time.perf_counter()
             try:

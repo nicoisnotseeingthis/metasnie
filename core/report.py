@@ -109,7 +109,7 @@ class Stats:
             ("Claimed", f"**{len(set(d['claims']))}**\n{_top(d['claims'])}", True),
             ("Available, not claimed", f"**{len(set(d['found']))}**\n{_top(d['found'])}", True),
             ("Capitalisation fixes", f"**{d['renamed']}**", True),
-            ("Look free, but Meta didn't hand them out", f"**{len(snap['refused'])}**\n{_top(snap['refused'])}", False),
+            ("Waiting for Meta to release them", f"**{len(snap['refused'])}**\n{_top(snap['refused'])}", False),
             ("Connection", link, False),
             ("Claiming", claims, False),
         ]

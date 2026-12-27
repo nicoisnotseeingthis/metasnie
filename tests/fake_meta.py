@@ -38,6 +38,7 @@ class FakeMeta:
         self.opens = {}                 # name -> when Meta starts to hand it out, even if it looks free before that
         self.handover = 0.0             # seconds a claim takes. Others for that name hear "try again later" meanwhile
         self.going_through = set()
+        self.asked = []                 # (profile id, name) for each question to the name check
         self.claim_reply = {}           # profile id (or "*") -> reply used instead of the real behaviour
         self.pages_down = False
         self.page_lag = 0.0             # seconds until a new name shows up on the profile page
@@ -114,6 +115,7 @@ class FakeMeta:
         if not acc or request.cookies.get("fs") != acc["fs"] or form.get("fb_dtsg") != "dtsg-" + acc["fs"]:
             return self._say({"errors": [{"message": "Please log in again", "code": 1357001}]})
         if "action_source" in wish:
+            self.asked.append((form["av"], name))
             status = "SUCCESS" if self.is_free(name) else "ERROR_COLLISION"
             return self._say({"data": {"fx_identity_management": {"validate_username_v4": {"status_code": status}}}})
         self.claims.append((time.perf_counter(), form["av"], name))
