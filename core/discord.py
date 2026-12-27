@@ -1,14 +1,19 @@
 import asyncio
 import collections
+import os
 import time
 
 import aiohttp
 
 from . import meta
 
-SENDER = "Horizon"
 COLORS = {"claimed": 0x2ECC71, "available": 0x3498DB, "rename": 0xF1C40F, "update": 0x5865F2, "problem": 0xE74C3C}
 RENAME_BATCH = 30
+
+
+def sender(env=os.environ):
+    """GitHub and a server can post to the same channel, so every message says which one wrote it."""
+    return f"Horizon {'GitHub' if env.get('GITHUB_ACTIONS') else env.get('RUNS_ON') or ''}".strip()
 
 
 class Discord:
@@ -63,7 +68,7 @@ class Discord:
             self._wake.clear()
 
     async def _send(self, embed, everyone):
-        payload = {"username": SENDER, "embeds": [embed],
+        payload = {"username": sender(), "embeds": [embed],
                    "allowed_mentions": {"parse": ["everyone"] if everyone else []}}
         if everyone:
             payload["content"] = "@everyone"
@@ -99,8 +104,8 @@ class Discord:
             return False
 
     async def test(self, url):
-        payload = {"username": SENDER, "embeds": [{"title": "Webhook works", "color": COLORS["available"],
-                                                   "description": "Alerts will show up here."}]}
+        payload = {"username": sender(), "embeds": [{"title": "Webhook works", "color": COLORS["available"],
+                                                     "description": "Alerts will show up here."}]}
         try:
             async with self._session.post(url, json=payload) as r:
                 return r.status < 300, f"HTTP {r.status}"

@@ -1,6 +1,9 @@
 import asyncio
+import contextlib
 import json
 import os
+import pty
+import re
 import shutil
 import signal
 import subprocess
@@ -12,6 +15,7 @@ import unittest
 sys.path[:0] = [os.path.dirname(os.path.dirname(os.path.abspath(__file__))), os.path.dirname(os.path.abspath(__file__))]
 
 from core import report  # noqa: E402
+from core.discord import sender  # noqa: E402
 from fake_meta import FakeMeta  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -58,6 +62,10 @@ class Report(unittest.TestCase):
         with open(self.path, "w") as f:
             f.write("{oops")
         self.assertEqual(self.stats().data["checks"], 0)
+
+    def test_every_message_says_where_it_comes_from(self):
+        self.assertEqual([sender({}), sender({"GITHUB_ACTIONS": "true"}), sender({"RUNS_ON": "VPS"})],
+                         ["Horizon", "Horizon GitHub", "Horizon VPS"])
 
     def test_an_empty_report_is_still_valid(self):
         empty = {**self.snap, "pass_seconds": None, "hot": 0, "hot_seconds": None, "p50": None, "react_ms": None,
@@ -106,6 +114,19 @@ class Headless(unittest.IsolatedAsyncioTestCase):
         async for line in self.process.stdout:
             self.lines.append(line.decode().rstrip())
 
+    @contextlib.asynccontextmanager
+    async def running(self, script):
+        """Like on a server, where systemd stops the script and everything it started."""
+        self.process = await asyncio.create_subprocess_exec("sh", script, cwd=self.dir, env=self.env, start_new_session=True,
+                                                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        self.reader = asyncio.ensure_future(self.read_output())
+        try:
+            yield
+        finally:
+            os.killpg(self.process.pid, signal.SIGTERM)
+            await asyncio.wait_for(self.process.wait(), 15)
+            await self.reader
+
     async def end(self, sig=signal.SIGTERM):
         if self.process.returncode is None:
             self.process.send_signal(sig)
@@ -123,13 +144,15 @@ class Headless(unittest.IsolatedAsyncioTestCase):
         return any(text in line for line in self.lines)
 
     async def test_claims_reports_and_stops_cleanly(self):
-        await self.begin(REPORT_NOW="1")
+        await self.begin(script=("-c", "import headless; headless.REPORT_AFTER = 5; headless.main()"), REPORT_NOW="1", RUNS_ON="VPS")
         await self.until(lambda: self.said("watching 41 names"))
         self.meta.taken.discard("name3")
         await self.until(lambda: self.said("CLAIMED name3") and len(self.meta.hooks) == 1)
         await self.until(lambda: len(self.meta.hooks) == 2, 16)
         fields = {f["name"]: f["value"] for f in self.meta.hooks[1]["embeds"][0]["fields"]}
         self.assertIn("`name3`", fields["Claimed"])
+        self.assertEqual({hook["username"] for hook in self.meta.hooks}, {"Horizon VPS"})
+        self.assertTrue(self.said("no automatic updates here"))     # this folder is not a git clone
         self.assertEqual(await self.end(signal.SIGINT), 0)
         self.assertTrue(self.said("asked to stop"))
         self.assertNotIn("**0**", fields["Checks"])
@@ -169,6 +192,56 @@ class Headless(unittest.IsolatedAsyncioTestCase):
         await self.reader
         self.assertTrue(self.said("FIX  account 1 (mine): login expired"), "\n".join(self.lines))
 
+    async def setup_terminal(self):
+        screen, (master, slave) = [], pty.openpty()
+        self.process = await asyncio.create_subprocess_exec(sys.executable, "headless.py", "--setup", cwd=self.dir, env=self.env,
+                                                            stdin=slave, stdout=slave, stderr=slave)
+        os.close(slave)
+        self.reader = asyncio.ensure_future(asyncio.sleep(0))
+        self.addAsyncCleanup(self.end)
+        self.addCleanup(os.close, master)
+
+        def read():
+            try:
+                screen.append(os.read(master, 65536).decode())
+            except OSError:
+                asyncio.get_running_loop().remove_reader(master)
+        asyncio.get_running_loop().add_reader(master, read)
+
+        async def paste(text, answer):
+            await asyncio.get_running_loop().run_in_executor(None, os.write, master, text.encode())
+            seen = len(screen)
+            await self.until(lambda: answer in "".join(screen[seen:]))
+        return screen, paste
+
+    async def test_setup_saves_webhook_and_accounts_without_showing_them(self):
+        hook = "https://discord.com/api/webhooks/123/very-secret"
+        rows = [{"PROFILE_ID": 1, "fs": "secret-one" + "x" * 6000, "username": "me"}, {"PROFILE_ID": "2", "fs": "secret-two"}]
+        screen, paste = await self.setup_terminal()
+        await self.until(lambda: "Paste your Discord webhook" in "".join(screen))
+        await paste("https://example.com/very-secret\r", "doesn't look right")
+        await paste(hook + "\r", "Paste your accounts")
+        await paste('[{"PROFILE_ID": "1", \r', "doesn't look right")
+        await paste("[]\r", "doesn't look right")
+        await paste(json.dumps(rows, indent=2).replace("\n", "\r") + "\r\r", "2 accounts saved.")
+        self.assertEqual(await asyncio.wait_for(self.process.wait(), 15), 0)
+        self.assertEqual(json.loads(self.read("secrets.json"))["webhook_url"], hook)
+        self.assertEqual([(r["PROFILE_ID"], r["fs"]) for r in json.loads(self.read("creds/creds.json"))],
+                         [("1", rows[0]["fs"]), ("2", "secret-two")])
+        self.assertNotIn("secret-", "".join(screen))
+        for name in ("secrets.json", "creds/creds.json"):
+            self.assertEqual(os.stat(os.path.join(self.dir, name)).st_mode & 0o777, 0o600)
+
+    async def test_setup_changes_nothing_when_both_steps_are_skipped(self):
+        self.write("creds/creds.json", CREDS)
+        screen, paste = await self.setup_terminal()
+        await self.until(lambda: "Paste your Discord webhook" in "".join(screen))
+        await paste("\r", "Paste your accounts")
+        await paste("\r", "Skipped, nothing changed.")
+        self.assertEqual(await asyncio.wait_for(self.process.wait(), 15), 0)
+        self.assertEqual(self.read("creds/creds.json"), CREDS)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "secrets.json")))
+
     async def test_damaged_creds_stop_the_tool_with_a_clear_message(self):
         self.write("creds/creds.json", "[{")
         await self.begin()
@@ -189,18 +262,53 @@ class Headless(unittest.IsolatedAsyncioTestCase):
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=cwd or self.dir,
                               check=True, capture_output=True, text=True).stdout
 
-    async def test_on_github_list_fixes_are_pushed_even_if_someone_else_pushed_first(self):
+    def publish(self):
+        """Turns the folder into a clone, and returns the repository and a second clone for somebody else's changes."""
         origin, other = (os.path.join(self.temp.name, n) for n in ("origin.git", "other"))
         self.git("init", "-q", "--bare", "-b", "main", origin, cwd=self.temp.name)
-        self.write(".gitignore", "creds/\nstate/\n__pycache__/\n")
+        self.write(".gitignore", "creds/\nstate/\n__pycache__/\n.venv/\n")
         self.git("init", "-q", "-b", "main")
         self.git("add", ".")
         self.git("commit", "-q", "-m", "start")
         self.git("remote", "add", "origin", origin)
-        self.git("push", "-q", "origin", "main")
+        self.git("push", "-q", "-u", "origin", "main")
+        self.git("clone", "-q", origin, other, cwd=self.temp.name)
+        return origin, other
+
+    async def test_run_sh_picks_up_what_changes_on_github_by_itself(self):
+        for name in ("run.sh", "requirements.txt"):
+            shutil.copy(os.path.join(ROOT, name), self.dir)
+        self.meta.taken.add("new")
+        self.write("headless.py", re.sub(r"(?m)^LOOK_EVERY = .*", "LOOK_EVERY = 1", self.read("headless.py")))
+        _, other = self.publish()
+        self.write(".venv/bin/python", f'#!/bin/sh\n[ "$2" = pip ] || exec "{sys.executable}" "$@"\n')
+        os.chmod(os.path.join(self.dir, ".venv/bin/python"), 0o755)
+
+        async def change(name, old, new, seen):
+            path = os.path.join(other, name)
+            with open(path) as f:
+                before = f.read()
+            self.assertIn(old, before)
+            with open(path, "w") as f:
+                f.write(before.replace(old, new))
+            self.git("commit", "-q", "-a", "-m", "change", cwd=other)
+            self.git("push", "-q", cwd=other)
+            await self.until(lambda: self.said(seen), 25)
+            self.assertTrue(self.said("something changed on GitHub"))
+            self.lines.clear()
+
+        async with self.running("run.sh"):
+            await self.until(lambda: self.said("watching 41 names"))
+            self.write("lists/names.txt", self.read("lists/names.txt").replace("name20\n", "NAME20\n"))
+            await change("lists/names.txt", "name21\n", "new\nname21\n", "watching 42 names")     # too close to the change above
+            self.assertEqual((self.git("status", "--short"), "new" in self.read("lists/names.txt").split()), ("", True))
+            await change("run.sh", "export RUNS_ON", "echo hello from the new one\nexport RUNS_ON", "hello from the new one")
+            await self.until(lambda: self.said("watching 42 names"))
+
+    async def test_on_github_list_fixes_are_pushed_even_if_someone_else_pushed_first(self):
+        origin, other = self.publish()
         await self.begin(GITHUB_ACTIONS="true", GITHUB_REF_NAME="main")
         await self.until(lambda: self.said("watching 41 names"))
-        self.git("clone", "-q", origin, other, cwd=self.temp.name)
         with open(os.path.join(other, "notes.txt"), "w") as f:
             f.write("hi")
         self.git("add", ".", cwd=other)
