@@ -31,6 +31,12 @@ class NoLine(Exception):
     """A new connection could not be opened."""
 
 
+def short(seconds):
+    if seconds < 1:
+        return f"{seconds * 1000:.0f}ms"
+    return f"{seconds:.1f}s" if seconds < 100 else f"{seconds / 60:.0f}min"
+
+
 def nobody():
     """A name that nobody has."""
     return "zq" + secrets.token_hex(5)
@@ -414,6 +420,7 @@ class Engine:
         self._last_free = now
         self._recent.clear()
         self._handling.add(entry.key)
+        entry.noticed = now - entry.seen_taken
         self._spawn(self._handle(entry, trusted, entry.state == meta.TAKEN, time.perf_counter()), self._decisions)
 
     # ---- deciding whether 'free' is real
@@ -559,14 +566,32 @@ class Engine:
         self.claimed += 1
         self.book.revive(entry.key)
         entry.state = meta.TAKEN
-        self.log(self._report_win(entry.name, result), "available")
+        self.log(self._report_win(entry.name, result, entry), "available")
 
-    def _report_win(self, name, result):
-        self.discord.claimed(name, result.account.contact, result.verified, result.gave_up)
+    def _facts(self, entry, result):
+        """How fast it went, for the message about a claim."""
+        snap = self.snapshot()
+        every = snap["hot_seconds"] if self.book.is_hot(entry) else snap["pass_seconds"]
+        speed = f"**{snap['per_second']:.0f} names/s**"
+        if snap["p50"]:
+            speed += f"\nanswers in {snap['p50']:.0f}ms"
+        if every:
+            speed += f"\nthis name every {short(every)}"
+        if snap["per_second"]:      # not known yet in the first second
+            yield "Checking", speed
+        if entry.noticed < 1e8:
+            yield "Noticed", f"at most **{short(entry.noticed)}**\nafter it got free"
+        yield "Claiming", f"**{short(result.took)}** after noticing\nfirst try after {short(result.sent)}"
+
+    def _report_win(self, name, result, entry=None):
+        facts = list(self._facts(entry, result)) if entry and result.took is not None else []
+        self.discord.claimed(name, result.account.contact, result.verified, result.gave_up, facts)
         self._emit("claimed", name=name, account=result.account.label)
         text = f"CLAIMED {name} on {result.account.label}"
         if result.gave_up:
             text += f", which gave up {result.gave_up} for it"
+        if result.took is not None:
+            text += f", {short(result.took)} after noticing that it's free"
         return text + ("" if result.verified else " (profile page didn't load, so please double-check)")
 
     def _announce(self, entry, why):

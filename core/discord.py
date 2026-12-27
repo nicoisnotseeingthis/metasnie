@@ -11,9 +11,13 @@ COLORS = {"claimed": 0x2ECC71, "available": 0x3498DB, "rename": 0xF1C40F, "updat
 RENAME_BATCH = 30
 
 
+def place(env=os.environ):
+    return "GitHub" if env.get("GITHUB_ACTIONS") else env.get("RUNS_ON") or ""
+
+
 def sender(env=os.environ):
     """GitHub and a server can post to the same channel, so every message says which one wrote it."""
-    return f"Horizon {'GitHub' if env.get('GITHUB_ACTIONS') else env.get('RUNS_ON') or ''}".strip()
+    return f"Horizon {place(env)}".strip()
 
 
 class Discord:
@@ -114,8 +118,10 @@ class Discord:
 
     # ---- messages
 
-    def claimed(self, name, account, verified=True, gave_up=None):
-        fields = [{"name": "Account", "value": f"`{account}`", "inline": True}]
+    def claimed(self, name, account, verified=True, gave_up=None, facts=()):
+        fields = [{"name": "Claimed by", "value": f"**{place() or 'this PC'}**", "inline": True},
+                  {"name": "Account", "value": f"`{account}`", "inline": True}]
+        fields += [{"name": title, "value": text, "inline": True} for title, text in facts]
         if gave_up:
             fields.append({"name": "Gave up", "value": f"`{gave_up}`", "inline": True})
         if not verified:

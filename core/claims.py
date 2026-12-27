@@ -27,7 +27,9 @@ async def wait_until(event, seconds):
         timer.cancel()
 
 
-Result = collections.namedtuple("Result", "kind detail account verified gave_up", defaults=(None, True, None))
+# sent and took: seconds from the moment the name looked free until the first try went out and until Meta said yes
+Result = collections.namedtuple("Result", "kind detail account verified gave_up sent took",
+                                defaults=(None, True, None, None, None))
 
 
 class Account:
@@ -397,11 +399,13 @@ class Claimer:
         interval = interval or self.cfg["snipe_interval"]
         seconds = interval * (self.cfg["snipe_rounds"] if rounds is None else rounds)
         extra = KEEP_TRYING if rounds is None and seconds else 0.0
+        started = time.perf_counter()
         try:
             acc, kind, detail, doubted = await self._volley(name, used, seen_at, 1 if gentle else self.cfg["snipe_burst"],
                                                             interval, seconds, extra, by_hand)
             if kind != meta.WON:
                 return Result(kind, detail, acc)
+            done = time.perf_counter()
             self._let_go([a for a in used if a is not acc])
             used = [acc]
             result = await self._settle(acc, name)
@@ -410,6 +414,8 @@ class Claimer:
                 for a in self.accounts:
                     if a is not acc and (a in doubted or a.id in recent):
                         self._move_back(a)
+                if seen_at is not None:
+                    result = result._replace(sent=started - seen_at, took=done - seen_at)
             return result
         finally:
             self._let_go(used)
