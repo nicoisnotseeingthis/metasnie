@@ -21,32 +21,29 @@ jobs:
       - run: pip install -q -r requirements.txt
       - run: |
           python - <<'PY'
-          import asyncio, collections, random, re, time, aiohttp
+          import asyncio, hashlib, re, time, aiohttp
           from core import meta
-          from core.engine import nobody
-          names = open("lists/text_content.txt").read().split()
-          special = ["entry", "Entry", "ENTRY", "nico", "akin", "Aiden", "Butter", nobody(), nobody(), nobody()]
-          many = [n for n in random.sample(names, 100) if n not in special]
-          EDGE = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0", "Accept-Language": "en-US,en;q=0.9"}
+          mark = lambda i: hashlib.sha256(i.encode()).hexdigest()[:6]
+          hide = lambda text: re.sub(r"\d{9,}", lambda m: "id:" + mark(m[0]), text)
           async def main():
-              seen = collections.Counter()
-              async with aiohttp.ClientSession() as s:
-                  async def ask(how, name, headers):
-                      async with s.request(how, meta.profile_url(name), headers=headers, allow_redirects=False) as r:
-                          text = await r.text(errors="replace")
-                          title = re.search(r"<title[^>]*>(.*?)</title>", text, re.S)
-                          return r.status, r.headers.get("Location", ""), meta.parse_username(text), title and title[1][:70], len(text)
-                  for name in special + many:
-                      start = time.time()
-                      quick = await ask("HEAD", name, meta.CHECK_HEADERS)
-                      page = await ask("GET", name, meta.CHECK_HEADERS)
-                      kind = meta.parse_status(quick[0], quick[1], name)
-                      match = "same name on page" if (page[2] or "").lower() == name.lower() else f"page shows {page[2]!r}"
-                      seen[kind, page[0], match if "same" in match else "page shows nothing or another name"] += 1
-                      if name in special or "same" not in match:
-                          edge = await ask("GET", name, EDGE)
-                          print(name, "| quick", quick[0], quick[1], kind, "| page", page[0], page[1], match, page[3], page[4], "| like Edge", edge[0], edge[1], edge[2], edge[3], edge[4], flush=True)
-                      await asyncio.sleep(max(0, 0.4 - (time.time() - start)))
-              for k, v in seen.items(): print("TOTAL", v, k)
+              async with aiohttp.ClientSession(headers=meta.CHECK_HEADERS) as s:
+                  async def page(path):
+                      async with s.get(meta.HORIZON + path, allow_redirects=False) as r:
+                          return r.status, r.headers.get("Location", ""), await r.text(errors="replace")
+                  for name in ("entry", "nico"):
+                      code, where, text = await page(f"/profile/{name}/")
+                      print(name, code, where, "name on page:", meta.parse_username(text))
+                      for word in ("display_name_ignore_block", '"username"', '"profile_id"', '"userID"', '"owner'):
+                          for m in list(re.finditer(re.escape(word), text))[:2]:
+                              print("   ", word, "...", hide(re.sub(r"\s+", " ", text[max(0, m.start() - 170): m.end() + 110])))
+                      ids = {}
+                      for i in re.findall(r"(?<!\d)\d{15,17}(?!\d)", text): ids[i] = ids.get(i, 0) + 1
+                      for i, n in sorted(ids.items(), key=lambda x: -x[1])[:12]:
+                          c, w, other = await page(f"/profile/{i}/")
+                          print("    number", mark(i), "seen", n, "times, its own page:", c, hide(w), meta.parse_username(other) if c == 200 else "")
+                  for _ in range(8):
+                      t0 = time.time()
+                      async with s.head(meta.HORIZON + "/profile/entry/", allow_redirects=False) as r: print(time.strftime("%H:%M:%S"), "entry", r.status, r.headers.get("Location", ""), flush=True)
+                      await asyncio.sleep(3)
           asyncio.run(main())
           PY
