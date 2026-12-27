@@ -11,7 +11,7 @@ from . import config, meta
 from .claims import Claimer, wait_until
 from .discord import Discord
 from .lines import BREATHER, Lines
-from .names import NameBook
+from .names import Entry, NameBook
 from .speed import BLOCKED, LIMITED, OPEN, Speed
 from .storage import DamagedFile
 
@@ -19,12 +19,21 @@ ANNOUNCE_AGAIN = 12 * 3600
 CARRY_ON_AFTER = 5
 EXTRA_DIALS = 8
 UNCONFIRMED_PER_MINUTE = 6
+SANITY_EVERY = 30
+NO_ANSWER = "none"
+ANSWERS = {meta.TAKEN: "taken", meta.FREE: "looks free", meta.RATE: "TOO MANY REQUESTS", meta.UNKNOWN: "strange answer",
+           NO_ANSWER: "no answer"}
 CLAIMABLE = ("SUCCESS", "OK_GENERIC")
 WHY_NOT = {"ERROR_COLLISION": "taken", "ERROR_INVALID": "not a valid name", "ERROR_RESERVED": "reserved by Meta"}
 
 
 class NoLine(Exception):
     """A new connection could not be opened."""
+
+
+def nobody():
+    """A name that nobody has."""
+    return "zq" + secrets.token_hex(5)
 
 
 def tls_context():
@@ -39,7 +48,7 @@ def tls_context():
 
 
 class Engine:
-    def __init__(self, cfg, emit, store=None, memory_file=None):
+    def __init__(self, cfg, emit, store=None, memory_file=None, trace=None):
         self.cfg, self._emit = cfg, emit
         self._store, self._memory_file = store, memory_file
         self.book = self.speed = self.dial = self.lines = self.claimer = self.discord = None
@@ -47,6 +56,7 @@ class Engine:
         self.found = self.claimed = self.renamed = 0
         self.checks = self.lost = self.blocks = 0
         self.latencies = collections.deque(maxlen=2000)
+        self.answers, self.trace = collections.Counter(), trace
         self._tls = None
         self._session = None
         self._checks, self._decisions = set(), set()
@@ -80,6 +90,7 @@ class Engine:
         self._tls = tls_context()
         self.load_names()
         self.claimer = Claimer(self.cfg, self.emit, self._wanted, self._store, self._tls)
+        self.claimer.trace = self.trace
         self.discord = Discord(self.cfg, self.log, self.claimer.profile_image)
         await self.discord.start()
         await self.claimer.start()
@@ -149,6 +160,8 @@ class Engine:
                 await asyncio.gather(*late, return_exceptions=True)
             await self._disconnect()
             self._save_memory()
+            if self.trace:
+                self.trace.flush()
             self.log("stopped")
             self._emit("state")
 
@@ -207,6 +220,10 @@ class Engine:
             else:
                 self._picks.append(self.book.picked)
             self._watch_mode()
+            if self.trace:
+                self.trace.flush()
+            if seconds % SANITY_EVERY == 1 % SANITY_EVERY and not self.paused and self.speed.mode != BLOCKED:
+                self._spawn(self._look_for_a_wall(), self._checks)
             if seconds % 15 == 0:
                 if self.book.reload():
                     self.log(f"list changed, now watching {len(self.book)} names")
@@ -282,17 +299,30 @@ class Engine:
         return line, 0.0 if line else wait
 
     async def _head(self, path, name, line=None):
+        start = time.perf_counter()
+        try:
+            code, where = await self._send(path, line)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, NoLine):
+            self._note(name, NO_ANSWER, "", start)
+            raise
+        status = meta.parse_status(code, where, name)
+        self._note(name, status, f"HTTP {code} {where}", start)
+        if status == meta.UNKNOWN:
+            self._tell("reply", f"Meta sent a reply I don't recognise: HTTP {code} {where[:120]}")
+        return status
+
+    def _note(self, name, status, detail, start):
+        self.answers[status] += 1
+        if self.trace:
+            self.trace.add(name, ANSWERS[status], detail, time.perf_counter() - start)
+
+    async def _send(self, path, line):
         if self._proxies:
             self._turn += 1
             async with self._session.head(meta.HORIZON + path.decode(), allow_redirects=False,
                                           proxy=self._proxies[self._turn % len(self._proxies)]) as r:
-                code, where = r.status, r.headers.get("Location", "")
-        else:
-            code, where = await self._ask(path, line)
-        status = meta.parse_status(code, where, name)
-        if status == meta.UNKNOWN:
-            self._tell("reply", f"Meta sent a reply I don't recognise: HTTP {code} {where[:120]}")
-        return status
+                return r.status, r.headers.get("Location", "")
+        return await self._ask(path, line)
 
     async def _ask(self, path, line):
         if line:
@@ -421,6 +451,13 @@ class Engine:
             return False
         return again == meta.FREE and (meta.TAKEN in controls or not controls)
 
+    async def _look_for_a_wall(self):
+        """Meta can also hide that it's limiting us, by sending the page of a taken name for every name."""
+        for _ in range(2):
+            if await self._probe(nobody()) != meta.TAKEN:
+                return
+        self._blocked("Meta says 'taken' even for names that nobody has, so free names can't be seen")
+
     def _blocked(self, why):
         if self.speed.mode == BLOCKED:
             return
@@ -431,8 +468,8 @@ class Engine:
 
     async def _try_unblock(self):
         now = asyncio.get_running_loop().time()
-        answers = await asyncio.gather(*(self._probe(name) for name in self._controls()))
-        if meta.TAKEN in answers:
+        free, *answers = await asyncio.gather(*(self._probe(name) for name in (nobody(), *self._controls())))
+        if meta.TAKEN in answers and free != meta.TAKEN:
             self.speed.unblock(now)
             self.log("Meta is answering normally again")
         else:
@@ -578,7 +615,7 @@ class Engine:
             async for line in self._test_checks(names):
                 yield line
             if any(a.tokens for a in self.claimer.accounts):
-                status = await self.claimer.validate("zq" + secrets.token_hex(5))
+                status = await self.claimer.validate(nobody())
                 yield status in CLAIMABLE, f"Meta's own name check answers {status or 'nothing'}"
             if self.cfg.get("webhook_enabled"):
                 yield await self.discord.exists(), "Discord webhook"
@@ -591,7 +628,7 @@ class Engine:
         self.dial = Speed(8, asyncio.get_running_loop().time())
         try:
             tests = [(n, meta.TAKEN) for n in random.sample(names, min(10, len(names)))]
-            tests.append(("zq" + secrets.token_hex(5), meta.FREE))
+            tests.append((nobody(), meta.FREE))
             right, took = 0, []
             for name, expected in tests:
                 start = time.perf_counter()
@@ -610,6 +647,52 @@ class Engine:
         finally:
             await self._disconnect()
 
+    async def look(self, names):
+        """Says in plain words what Meta and the tool think about a few names. Claims nothing."""
+        await self.open()
+        self._connect()
+        self._seconds = self.lines.connect_seconds = 5.0
+        self.speed = self.dial = Speed(8, asyncio.get_running_loop().time())
+        try:
+            yield {meta.FREE: "Meta answers this machine normally.",
+                   meta.TAKEN: "Meta is limiting this machine: it says 'taken' even for a name that nobody has.",
+                   meta.RATE: "Meta is limiting this machine: too many requests.",
+                   }.get(await self._probe(nobody()), "Meta gives this machine no clear answer right now.")
+            for name in names:
+                entry = self.book.entries.get(name.lower())
+                spelling = entry.name if entry else name
+                yield f"\n{spelling}: {await self._verdict(spelling)}"
+                yield "   " + self._what_we_do(name.lower(), entry)
+        finally:
+            await self._disconnect()
+            await self.close()
+
+    async def _verdict(self, name):
+        page, says = await self._probe(name), await self.claimer.validate(name)
+        shown = ANSWERS[page or NO_ANSWER]
+        if page == meta.FREE:
+            variant = await self._find_case(Entry(name))
+            if variant:
+                return f"taken, its owner writes it {variant}"
+        if says in CLAIMABLE:
+            return "AVAILABLE" if page == meta.FREE else f"Meta's own name check says it's free, but its page says: {shown}"
+        if page != meta.FREE:
+            return shown
+        if says is None:
+            return "its page looks free, but no account is logged in to ask Meta's own name check"
+        return f"its page looks free, but Meta's own name check says: {WHY_NOT.get(says, says)}. So nobody can claim it right now"
+
+    def _what_we_do(self, key, entry):
+        if key in self.claimer.own_names():
+            return "One of your accounts has it or let go of it a few minutes ago, so the tool leaves it alone."
+        if not entry:
+            return "It's not on your list, so the tool doesn't watch it."
+        dead = self.book.dead.get(key)
+        if not dead:
+            return "It's on your list and gets checked all the time."
+        since, again = (time.strftime("%b %d %H:%M", time.localtime(dead[k])) for k in ("since", "next"))
+        return f"It's on your list. The tool couldn't get it {dead['tries']} times since {since} and tries again after {again}."
+
     # ---- numbers for the screen and the reports
 
     def snapshot(self):
@@ -626,6 +709,8 @@ class Engine:
             "names": len(book) if book else 0, "hot": book.hot_count if book else 0,
             "dead": len(book.dead) if book else 0, "passes": book.passes if book else 0,
             "checks": self.checks, "lost": self.lost, "blocks": self.blocks,
+            "answers": dict(self.answers), "too_many": self.answers[meta.RATE],
+            "refused": [book.entries[k].name for k in book.dead if k in book.entries] if book else [],
             "found": self.found, "claimed": self.claimed, "renamed": self.renamed,
             "p50": lat[len(lat) // 2] * 1000 if lat else None,
             "p95": lat[int(len(lat) * 0.95)] * 1000 if lat else None,

@@ -2,11 +2,13 @@ import collections
 import time
 
 from .discord import COLORS
+from .engine import ANSWERS
+from .meta import UNKNOWN
 from .speed import BLOCKED, LIMITED
 from .storage import DamagedFile, path_of, read_json, write_json
 
 COUNTERS = {"checks": "checks", "timeouts": "lost", "attempts": "shots", "throttled": "cooldowns",
-            "false_pos": "false_wins", "renamed": "renamed"}
+            "false_pos": "false_wins", "renamed": "renamed", "too_many": "too_many"}
 
 
 def duration(seconds):
@@ -30,6 +32,12 @@ def status_line(snap):
               f"{100 * snap['lost'] / max(1, snap['checks']):.1f}% lost",
               f"found {snap['found']}", f"claimed {snap['claimed']}"]
     return " | ".join(parts)
+
+
+def answers_line(answers):
+    """How Meta answered, so a limit is easy to see."""
+    shown = [k for k in ANSWERS if k != UNKNOWN or answers.get(k)]
+    return "answers: " + ", ".join(f"{answers.get(k, 0):,} {ANSWERS[k].lower().replace('looks', 'look')}" for k in shown)
 
 
 def _top(names, cap=10):
@@ -56,7 +64,8 @@ class Stats:
 
     def _fresh(self):
         return {"since": self.wall(), "checks": 0, "timeouts": 0, "runtime": 0.0, "limited": 0.0, "blocked": 0.0,
-                "runs": 0, "found": [], "claims": [], "attempts": 0, "throttled": 0, "false_pos": 0, "renamed": 0}
+                "runs": 0, "found": [], "claims": [], "attempts": 0, "throttled": 0, "false_pos": 0, "renamed": 0,
+                "too_many": 0}
 
     def add(self, snap, seconds):
         for key, source in COUNTERS.items():
@@ -89,6 +98,7 @@ class Stats:
         if snap["p50"] is not None:
             link += f"\nanswers in {snap['p50']:.0f}ms \u00b7 slowest 5% over {snap['p95']:.0f}ms"
         link += f" \u00b7 {100 * d['timeouts'] / max(1, d['checks']):.1f}% lost"
+        link += f"\n'too many requests' from Meta: {d['too_many']:,}"
         claims = f"{d['attempts']} tries \u00b7 {d['throttled']} cooldowns \u00b7 {d['false_pos']} fake successes caught"
         if snap["react_ms"] is not None:
             claims += f"\nfirst try {snap['react_ms']:.0f}ms after spotting a name"
@@ -99,6 +109,7 @@ class Stats:
             ("Claimed", f"**{len(set(d['claims']))}**\n{_top(d['claims'])}", True),
             ("Available, not claimed", f"**{len(set(d['found']))}**\n{_top(d['found'])}", True),
             ("Capitalisation fixes", f"**{d['renamed']}**", True),
+            ("Look free, but Meta didn't hand them out", f"**{len(snap['refused'])}**\n{_top(snap['refused'])}", False),
             ("Connection", link, False),
             ("Claiming", claims, False),
         ]

@@ -75,6 +75,7 @@ class Claimer:
         self.ssl = ssl
         self.accounts = []
         self.held, self.left = self.store.history()
+        self.trace = None
         self.fakes = {}
         self.shots = self.cooldowns = self.false_wins = 0
         self.first_shot_ms = collections.deque(maxlen=500)
@@ -333,7 +334,7 @@ class Claimer:
     # ---- claiming
 
     async def _shot(self, acc, name, seen_at=None):
-        body = acc.form + meta.claim_variables(acc.id, name)
+        body, start = acc.form + meta.claim_variables(acc.id, name), time.perf_counter()
         self.shots += 1
         acc.last_shot = time.monotonic()
         if seen_at is not None:
@@ -348,7 +349,12 @@ class Claimer:
             acc.in_flight -= 1
             if not acc.in_flight:
                 self._idle.set()
+        self._note(name, f"claim with {acc.nick}", "got it" if kind == meta.WON else detail, start)
         return acc, kind, detail
+
+    def _note(self, name, what, detail, start):
+        if self.trace:
+            self.trace.add(name, what, detail, time.perf_counter() - start)
 
     def _candidates(self, key, by_hand):
         ready = [a for a in self.ready() if (a.name or "").lower() != key]
@@ -524,12 +530,14 @@ class Claimer:
         now = time.monotonic()
         for acc in sorted((a for a in self.accounts if a.tokens), key=lambda a: a.cool_until > now):
             body = meta.gql_form(acc.tokens, meta.VALIDATE_OP, acc.id) + meta.validate_variables(acc.id, name)
+            start = time.perf_counter()
             try:
                 async with acc.session.post(meta.API, data=body.encode(), timeout=aiohttp.ClientTimeout(total=8),
                                             headers=meta.gql_headers(acc.tokens, meta.VALIDATE_OP, acc.id)) as r:
                     status = meta.read_validation(await r.text(errors="replace"))
             except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
                 status = None
+            self._note(name, f"name check with {acc.nick}", status or "no answer", start)
             if status:
                 return status
         return None

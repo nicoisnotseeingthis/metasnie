@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import collections
 import contextlib
 import json
 import os
@@ -10,7 +11,7 @@ import sys
 import threading
 import time
 
-from core import config, report
+from core import config, report, trace
 from core.engine import Engine
 from core.storage import ROOT, Accounts, DamagedFile, path_of, write_json, write_text
 
@@ -28,6 +29,7 @@ SAVE_EVERY = 60
 REPORT_AFTER = 60
 LOOK_EVERY = 300
 TIME_TO_CLOSE = 600
+REQUESTS = path_of("state", "requests.log")
 
 
 def say(text, tag="info"):
@@ -113,7 +115,9 @@ class Runner:
         write_creds()
         self.cfg = config.load()
         self.stats = report.Stats()
-        self.engine = Engine(self.cfg, self.on_event)
+        # Not on GitHub: everybody can read the logs there, and 500 lines a second are too many for it.
+        self.engine = Engine(self.cfg, self.on_event, trace=trace.Trace(REQUESTS) if os.environ.get("RUNS_ON") else None)
+        self._answers = collections.Counter()
         self.sync = None
         if os.environ.get("GITHUB_ACTIONS"):
             self.sync = ListSync([config.list_path(self.cfg), config.list_path(self.cfg, "priority_list")])
@@ -140,6 +144,11 @@ class Runner:
             self.stats.save()
         except OSError as e:
             say(f"could not save stats: {e}", "warn")
+
+    def post_status(self):
+        snap = self.engine.snapshot()
+        before, self._answers = self._answers, collections.Counter(snap["answers"])
+        say(f"{report.status_line(snap)} | {report.answers_line(self._answers - before)}", "stats")
 
     def post_report(self):
         snap = self.engine.snapshot()
@@ -201,7 +210,7 @@ class Runner:
             if limit and time.monotonic() - self._begin >= limit:
                 return say("max runtime reached, stopping")
             if seconds % STATUS_EVERY == 0:
-                say(report.status_line(self.engine.snapshot()), "stats")
+                self.post_status()
             if seconds % SAVE_EVERY == 0:
                 self.count()
             if seconds >= REPORT_AFTER and (report_now or self.stats.due(self.cfg["report_hours"])):
@@ -220,6 +229,30 @@ async def check():
         print(("  ok   " if ok else "  FIX  ") + text, flush=True)
     print("\nEverything works." if not failed else f"\n{failed} thing(s) to fix, see the FIX lines above.")
     return 1 if failed else 0
+
+
+async def explain(names):
+    engine = Engine({**config.load(), "snipe_mode": False}, lambda *a, **k: None)
+    async for text in engine.look(names):
+        print(text, flush=True)
+
+
+def show(names):
+    """Every request of the tool that runs on this machine, live. With names, only the ones about them."""
+    if names:
+        run(explain(names))
+        print("\nThe last requests for that, then new ones as they happen. Ctrl+C ends this.", flush=True)
+    wanted = {n.lower() for n in names}
+    if not os.path.exists(REQUESTS):
+        print("Nothing is written down yet. That starts within 5 minutes after an update, while the tool runs on a server.")
+        return 1
+    for row in trace.past(REQUESTS, wanted):
+        print(trace.pretty(row))
+    for row in trace.follow(REQUESTS, wanted):
+        if row:
+            print(trace.pretty(row))
+        else:
+            sys.stdout.flush()
 
 
 @contextlib.contextmanager
@@ -299,6 +332,7 @@ def main():
         stream.reconfigure(errors="replace")
     parser = argparse.ArgumentParser(description="Watches the name list without a window.")
     parser.add_argument("--check", action="store_true", help="test logins, connection and webhook, then exit")
+    parser.add_argument("--show", nargs="*", metavar="NAME", help="show every request live, or only the ones for some names")
     if termios:
         parser.add_argument("--setup", action="store_true", help="add webhook and accounts, then exit")
     args = parser.parse_args()
@@ -310,6 +344,8 @@ def main():
     try:
         if termios and args.setup:
             return setup()
+        if args.show is not None:
+            return show(args.show)
         return run(check() if args.check else Runner().run())
     except DamagedFile as e:
         say(f"{e}. Fix or delete that file, nothing was changed.", "err")

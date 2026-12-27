@@ -30,7 +30,8 @@ class Report(unittest.TestCase):
         self.now = 1000.0
         self.snap = {"checks": 100, "lost": 2, "shots": 3, "cooldowns": 0, "false_wins": 1, "renamed": 1, "mode": "limited",
                      "per_second": 15.0, "pass_seconds": 150.0, "hot": 4, "hot_seconds": 1.1, "names": 2000, "p50": 120.0,
-                     "p95": 180.0, "react_ms": 2.0, "paused": False, "found": 0, "claimed": 0,
+                     "p95": 180.0, "react_ms": 2.0, "paused": False, "found": 0, "claimed": 0, "too_many": 5,
+                     "refused": ["akin"], "answers": {"taken": 95, "rate": 5},
                      "accounts": [{"id": "1", "number": 1, "nick": "sniper 1", "contact": "sniper 1 (me@example.com)", "name": "me",
                                    "status": "ready"}]}
 
@@ -52,6 +53,10 @@ class Report(unittest.TestCase):
         self.assertIn("**25%** of the time", fields["Online"])
         self.assertIn("limited 100%", fields["Connection"])
         self.assertIn("`nice`", fields["Claimed"])
+        self.assertIn("'too many requests' from Meta: 10", fields["Connection"])
+        self.assertIn("`akin`", fields["Look free, but Meta didn't hand them out"])
+        self.assertEqual(report.answers_line(self.snap["answers"]),
+                         "answers: 95 taken, 0 look free, 5 too many requests, 0 no answer")
         self.assertEqual(fields["Accounts"], "sniper 1 (me@example.com): `me` ready")
         self.assertNotIn("me@example.com", str(s.embed(self.snap, "nick")))
         self.assertTrue(all(0 < len(v) <= 1024 for v in fields.values()))
@@ -170,6 +175,43 @@ class Headless(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(secret, output)
         self.assertTrue(self.said("CLAIMED name3 on sniper 1 (name3)"))
         self.assertNotIn("Traceback", output)
+
+    async def test_every_request_can_be_watched_on_a_server(self):
+        creds = json.dumps([{**json.loads(CREDS)[0], "label": "sniper 1", "email": "me@example.com"}])
+        self.write("creds/creds.json", creds)
+        self.meta.refused.add("name3")
+        await self.begin(script=("-c", "import headless; headless.STATUS_EVERY = 2; headless.main()"), RUNS_ON="VPS")
+        await self.until(lambda: self.said("watching 41 names"))
+        self.meta.taken.discard("name3")
+        await self.until(lambda: self.said("name3 looks free but Meta won't hand it out") and self.said("answers: "))
+        viewer = await asyncio.create_subprocess_exec(sys.executable, "headless.py", "--show", "NAME3", cwd=self.dir, env=self.env,
+                                                      stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        everything = await asyncio.create_subprocess_exec(sys.executable, "headless.py", "--show", cwd=self.dir, env=self.env,
+                                                          stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        await asyncio.sleep(4)
+        texts = []
+        for p in (viewer, everything):
+            p.send_signal(signal.SIGINT)
+            texts.append((await asyncio.wait_for(p.communicate(), 10))[0].decode())
+            self.assertEqual(p.returncode, 0, texts[-1])
+        about, live = texts
+        self.assertIn("Meta answers this machine normally.", about)
+        self.assertIn("name3: its page looks free, but Meta's own name check says: taken", about)
+        self.assertRegex(about, r"name3 +looks free +\d+ms +HTTP 302")
+        self.assertRegex(about, r"name3 +claim with sniper 1 +\d+ms +USERNAME_VALIDATION_FAILED")
+        self.assertNotRegex(about, r"name4 +taken")
+        self.assertGreater(live.count(" taken "), 300)
+        self.assertGreater(len({line.split()[1] for line in live.splitlines()}), 35)
+        await self.end()
+        written = self.read("state/requests.log")
+        for text in (about, live, written):
+            for secret in ("top-secret-token", "me@example.com", "Traceback"):
+                self.assertNotIn(secret, text)
+
+    async def test_requests_are_only_written_down_on_a_server(self):
+        await self.begin(MAX_RUNTIME="2")
+        await asyncio.wait_for(self.process.wait(), 15)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "state", "requests.log")))
 
     async def test_max_runtime(self):
         await self.begin(MAX_RUNTIME="2")
