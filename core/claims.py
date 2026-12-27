@@ -27,8 +27,8 @@ async def wait_until(event, seconds):
         timer.cancel()
 
 
-# sent and took: seconds from the moment the name looked free until the first try went out and until Meta said yes
-Result = collections.namedtuple("Result", "kind detail account verified gave_up sent took",
+# claim: seconds from sending the try that worked until Meta said yes. took: the same, from the moment the name looked free
+Result = collections.namedtuple("Result", "kind detail account verified gave_up claim took",
                                 defaults=(None, True, None, None, None))
 
 
@@ -49,6 +49,7 @@ class Account:
         self.last_in_line_until = 0.0
         self.in_flight = 0
         self.last_shot = self.last_asked = 0.0
+        self.won_in = None
         self.target = None
 
     def apply(self, row):
@@ -365,6 +366,8 @@ class Claimer:
             acc.in_flight -= 1
             if not acc.in_flight:
                 self._idle.set()
+        if kind == meta.WON:
+            acc.won_in = time.perf_counter() - start
         self._note(name, f"claim with {acc.nick}", "got it" if kind == meta.WON else detail, start)
         return acc, kind, detail
 
@@ -414,13 +417,12 @@ class Claimer:
         interval = interval or self.cfg["snipe_interval"]
         seconds = interval * (self.cfg["snipe_rounds"] if rounds is None else rounds)
         extra = KEEP_TRYING if rounds is None and seconds else 0.0
-        started = time.perf_counter()
         try:
             acc, kind, detail, doubted = await self._volley(name, used, seen_at, 1 if gentle else self.cfg["snipe_burst"],
                                                             interval, seconds, extra, by_hand)
             if kind != meta.WON:
                 return Result(kind, detail, acc)
-            done = time.perf_counter()
+            done, answered_in = time.perf_counter(), acc.won_in
             self._let_go([a for a in used if a is not acc])
             used = [acc]
             result = await self._settle(acc, name)
@@ -429,8 +431,7 @@ class Claimer:
                 for a in self.accounts:
                     if a is not acc and (a in doubted or a.id in recent):
                         self._move_back(a)
-                if seen_at is not None:
-                    result = result._replace(sent=started - seen_at, took=done - seen_at)
+                result = result._replace(claim=answered_in, took=None if seen_at is None else done - seen_at)
             return result
         finally:
             self._let_go(used)

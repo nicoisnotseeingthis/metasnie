@@ -118,9 +118,10 @@ class Discord:
 
     # ---- messages
 
-    def claimed(self, name, account, verified=True, gave_up=None, facts=()):
+    def claimed(self, name, account, email=None, verified=True, gave_up=None, facts=()):
         fields = [{"name": "Claimed by", "value": f"**{place() or 'this PC'}**", "inline": True},
-                  {"name": "Account", "value": f"`{account}`", "inline": True}]
+                  {"name": "Account", "value": f"`{account}`", "inline": True},
+                  {"name": "Email", "value": f"`{email}`" if email else "none saved for this account", "inline": True}]
         fields += [{"name": title, "value": text, "inline": True} for title, text in facts]
         if gave_up:
             fields.append({"name": "Gave up", "value": f"`{gave_up}`", "inline": True})

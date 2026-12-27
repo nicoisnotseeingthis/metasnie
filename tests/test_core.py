@@ -650,8 +650,10 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((fields["Claimed by"], fields["Account"]), ("**VPS**", "`account 1`"))
         self.assertRegex(fields["Checking"], r"^\*\*[1-9]\d* names/s\*\*\nanswers in \d+ms\nthis name every ")
         self.assertRegex(fields["Noticed"], r"^at most \*\*\d+ms\*\*")
-        took, sent = (int(n) for n in re.findall(r"(\d+)ms", fields["Claiming"]))
-        self.assertTrue(120 <= took < 400 and sent < 60, fields["Claiming"])
+        self.assertEqual(fields["Email"], "none saved for this account")
+        claim, took = (int(n) for n in re.findall(r"(\d+)ms", fields["Claiming"]))
+        self.assertTrue(120 <= claim <= took < 400, fields["Claiming"])
+        self.assertTrue(self.says(f"the claim itself took {claim}ms"))
         self.assertTrue(self.says(f"CLAIMED name7 on account 1 (name7), which gave up mine for it, {took}ms after noticing")
                         or self.says(f"CLAIMED name7 on account 1 (name7), {took}ms after noticing"))
 
