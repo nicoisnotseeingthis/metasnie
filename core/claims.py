@@ -11,7 +11,7 @@ from .storage import Accounts, DamagedFile
 REFRESH_EVERY = 240
 WARM_EVERY = 15
 REST = 180                  # how long an account keeps a fresh name before the next one may replace it
-HANDS_OFF = 600             # how long nobody touches a name that one of our accounts let go of
+LET_GO = 600                # a name we gave up can look taken for a while before it's really somebody else's
 LAST_IN_LINE = 6 * 3600
 KEEP_TRYING = 2.0           # Meta often hands a name out only a second or two after it starts to look free
 VERIFY_DELAYS = (0.2, 0.4, 0.8, 1.5, 3.0, 6.0)
@@ -213,11 +213,11 @@ class Claimer:
         self._save(acc)
 
     def _got_name(self, acc, old):
-        """Names we let go of are left alone, or our accounts would take each other's old names in circles."""
+        """Only spare accounts take back a name we let go of, or our accounts would swap names in circles."""
         now, new, old = int(time.time()), acc.name.lower(), (old or "").lower()
         if new != old:
             acc.since = now
-            if old:
+            if old and not self.holder(old):
                 self.left[old] = now
             self.left.pop(new, None)
         self._save_history(acc)
@@ -237,23 +237,34 @@ class Claimer:
             self._log(f"could not update creds.json: {e}", "err")
         self.emit("accounts")
 
-    def own_names(self):
-        """Names our accounts have, or let go of a moment ago. That leaves time to move one by hand."""
-        recent = time.time() - HANDS_OFF
-        return ({name.lower() for a in self.accounts for name in (a.name, a.before) if name}
-                | {key for key, at in self.left.items() if at > recent})
+    def holder(self, key):
+        """Our account with this name, as far as we know."""
+        return next((a for a in self.accounts if (a.name or "").lower() == key), None)
+
+    def swapping(self, key):
+        """True while we check that an account really got the name it gave this one up for."""
+        return any((a.before or "").lower() == key for a in self.accounts)
+
+    async def let_go(self, acc, key):
+        """Was the name taken off our account, by hand or by the other copy of this tool? Its page can be a bit late."""
+        for delay in (0, *VERIFY_DELAYS[:3]):
+            await asyncio.sleep(delay)
+            await self._refresh_name(acc)
+            if (acc.name or "").lower() != key:
+                return True
+        return False
 
     def seen_taken(self, key):
         """Somebody else took a name we let go of, so the next time it's free is a new chance."""
         self.fakes.pop(key, None)
-        if key in self.left and key not in self.own_names():
+        if self.left.get(key, time.time()) < time.time() - LET_GO:
             del self.left[key]
             self._save_history()
 
     def skip(self, key):
         """When a name is free while every account only just got another one, those are not given up for it later."""
         able = [a for a in self.accounts if a.tokens and not self._excluded(a)]
-        if able and all(self._just_won(a) for a in able):
+        if able and all(self.just_won(a) for a in able):
             self.left[key] = int(time.time())
             self._save_history()
 
@@ -268,7 +279,7 @@ class Claimer:
     def _held_since(self, acc):
         return -1 if self._is_spare(acc) else acc.since
 
-    def _just_won(self, acc):
+    def just_won(self, acc):
         """Names that drop together must not push each other out of the same account."""
         return acc.before is not None or time.time() - self._held_since(acc) < REST
 
@@ -307,9 +318,10 @@ class Claimer:
         acc.last_in_line_until = time.monotonic() + LAST_IN_LINE
 
     async def _upkeep(self):
-        due = {}
+        due, turn = {}, 0
         while True:
             await asyncio.sleep(WARM_EVERY)
+            turn += 1
             now = time.monotonic()
             jobs = []
             for i, acc in enumerate(self.accounts):
@@ -320,6 +332,8 @@ class Claimer:
                     jobs.append(self.refresh(acc))
                 else:
                     jobs.append(self._keep_warm(acc))
+                    if (turn + i) % 2:      # a name can change by hand or by the other copy of this tool
+                        jobs.append(self._refresh_name(acc))
             await asyncio.gather(*jobs, return_exceptions=True)
 
     async def _keep_warm(self, acc):
@@ -362,7 +376,8 @@ class Claimer:
         ready = [a for a in self.ready() if (a.name or "").lower() != key]
         if by_hand:
             return ready
-        return [a for a in ready if not self._just_won(a) and (key not in self.left or self._is_spare(a))]
+        ours = key in self.left or self.holder(key)
+        return [a for a in ready if not self.just_won(a) and (not ours or self._is_spare(a))]
 
     def _pick(self, key, by_hand):
         """Spare accounts go first, then the one that has had its name the longest.
