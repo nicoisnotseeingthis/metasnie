@@ -11,7 +11,7 @@ from unittest import mock
 
 sys.path[:0] = [os.path.dirname(os.path.dirname(os.path.abspath(__file__))), os.path.dirname(os.path.abspath(__file__))]
 
-from core import claims, config, engine, lines, meta, names, speed, storage  # noqa: E402
+from core import claims, config, engine, lines, meta, names, speed, storage, trace  # noqa: E402
 from fake_meta import LATER, REFUSED, FakeMeta, refusal  # noqa: E402
 
 claims.VERIFY_DELAYS = (0.02, 0.05, 0.1, 0.3, 0.4)
@@ -115,6 +115,36 @@ class Files(unittest.TestCase):
             self.assertNotIn("discord.example", f.read())
         self.assertEqual(config.load({})["webhook_url"], "https://discord.example/abc")
         self.assertEqual(config.load({"WEBHOOK_URL": "https://other.example/x"})["webhook_url"], "https://other.example/x")
+
+
+class Requests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = os.path.join(self.dir.name, "requests.log")
+
+    def test_two_files_take_turns_and_nothing_gets_lost_for_the_viewer(self):
+        t = trace.Trace(self.path, keep=300)
+        t.add("first", "taken", "HTTP 200", 0.064)
+        t.flush()
+        viewer = trace.follow(self.path, {"cool"}, pause=0)
+        self.assertIsNone(next(viewer))
+        seen = []
+        for i in range(60):
+            t.add("Cool" if i % 2 else "other", "looks free", f"HTTP 302\n\t{i}", 0.05)
+            t.flush()
+            seen += [row for row in (next(viewer), next(viewer)) if row]
+        self.assertEqual([row.split("\t")[3] for row in seen], [f"HTTP 302 {i}" for i in range(1, 60, 2)])
+        self.assertEqual(sorted(os.listdir(self.dir.name)), ["requests.log", "requests.log.old"])
+        self.assertLess(sum(os.path.getsize(os.path.join(self.dir.name, f)) for f in os.listdir(self.dir.name)), 800)
+        self.assertEqual([row.split("\t")[3] for row in trace.past(self.path, {"cool"}, 2)], ["HTTP 302 57", "HTTP 302 59"])
+        self.assertIn("looks free", trace.pretty(seen[0]))
+
+    def test_a_full_disk_does_not_matter(self):
+        t = trace.Trace(os.path.join(self.dir.name, "missing", "requests.log"))
+        t.add("a", "taken", "", 0.1)
+        t.flush()
+        self.assertEqual(t._rows, [])
 
 
 class Names(unittest.TestCase):
@@ -923,6 +953,47 @@ class Live(unittest.IsolatedAsyncioTestCase):
         await self.until(lambda: self.engine.speed.mode != speed.BLOCKED)
         self.meta.taken.discard("name9")
         await self.until(lambda: self.engine.claimed)
+
+    async def test_when_every_name_looks_taken_it_notices_and_waits(self):
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.object(engine, "SANITY_EVERY", 1).start()
+        await self.launch()
+        await asyncio.sleep(1.5)
+        self.assertEqual((self.engine.speed.mode, self.engine.blocks), (speed.OPEN, 0))
+        self.meta.mode = "wall"
+        self.meta.taken.discard("name9")
+        await self.until(lambda: self.engine.speed.mode == speed.BLOCKED)
+        self.assertTrue(self.says("Meta says 'taken' even for names that nobody has"))
+        self.engine.speed.resume_at = 0
+        await self.until(lambda: self.engine.speed.blocks == 2)
+        self.meta.mode = "normal"
+        self.engine.speed.resume_at = 0
+        await self.until(lambda: self.engine.claimed)
+
+    async def look(self, *names):
+        return [line async for line in self.engine.look(names)]
+
+    async def test_a_name_is_explained_in_plain_words(self):
+        await self.launch(extra=("Cool",))
+        self.meta.refused.add("name4")
+        self.meta.taken -= {"name4", "Cool"}
+        self.meta.taken.add("COOL")
+        await self.until(lambda: "name4" in self.engine.book.dead)
+        await self.engine.close()
+        said = await self.look("name4", "name5", "COOL", "stranger", "mine")
+        text = "\n".join(said)
+        self.assertEqual(said[0], "Meta answers this machine normally.")
+        self.assertIn("name4: its page looks free, but Meta's own name check says: taken. So nobody can claim it", text)
+        self.assertIn("The tool couldn't get it", text)
+        self.assertIn("name5: taken\n   It's on your list and gets checked all the time.", text)
+        self.assertIn("COOL: taken", text)
+        self.assertIn("stranger: AVAILABLE\n   It's not on your list, so the tool doesn't watch it.", text)
+        self.assertIn("mine: taken\n   One of your accounts has it", text)
+        self.meta.mode = "wall"
+        said = await self.look("stranger")
+        self.assertIn("Meta is limiting this machine", said[0])
+        self.assertIn("name check says it's free, but its page says: taken", said[1])
+        self.assertEqual(self.engine.claimed, 0)
 
     async def test_blocked_from_the_very_start(self):
         self.meta.mode = "bounce"

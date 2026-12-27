@@ -29,7 +29,8 @@ class FakeMeta:
         self.taken = set()              # exact spelling, like the real profile links
         self.accounts = {}              # profile id -> {"fs", "name"}
         self.refused = set()            # looks free, but Meta won't hand it out
-        self.mode = "normal"            # "bounce" = every name looks free, "silent" = no answers, "busy" = HTTP 429
+        self.mode = "normal"            # "bounce" = every name looks free, "wall" = every name looks taken,
+                                        # "silent" = no answers, "busy" = HTTP 429
         self.quota = None               # requests left before it goes silent
         self.delay = self.claim_delay = 0.0
         self.page_work = 0.0            # seconds a connection stays busy after the answer to a HEAD, like the real one
@@ -95,7 +96,7 @@ class FakeMeta:
         self._busy_until[id(request.transport)] = time.perf_counter() + self.page_work
         if self.mode == "busy":
             return web.Response(status=429)
-        there = name in self.taken and self.mode != "bounce"
+        there = self.mode == "wall" or name in self.taken and self.mode != "bounce"
         return web.Response(status=302, headers={"Location": f"{self.url}/profile/{name}/?next" if there else self.url + "/"})
 
     async def _login_page(self, request):
