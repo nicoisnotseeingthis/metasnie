@@ -1,0 +1,22 @@
+# Temporary. Asks once about a few names. Uses no accounts, secrets or Discord.
+name: name check
+
+on:
+  push:
+    branches: [claude/gifted-ptolemy-vb1ram]
+    paths: ['.github/workflows/name_check.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -r requirements.txt
+      - run: python headless.py --show akin Aiden Rider Twin lunch Butter linen sonar Uncle sad SLayer goblin Fan entry OFFWHITE dan Glow || true
