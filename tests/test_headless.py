@@ -54,7 +54,7 @@ class Report(unittest.TestCase):
         self.assertIn("limited 100%", fields["Connection"])
         self.assertIn("`nice`", fields["Claimed"])
         self.assertIn("'too many requests' from Meta: 10", fields["Connection"])
-        self.assertIn("`akin`", fields["Look free, but Meta didn't hand them out"])
+        self.assertIn("`akin`", fields["Waiting for Meta to release them"])
         self.assertEqual(report.answers_line(self.snap["answers"]),
                          "answers: 95 taken, 0 look free, 5 too many requests, 0 no answer")
         self.assertEqual(fields["Accounts"], "sniper 1 (me@example.com): `me` ready")

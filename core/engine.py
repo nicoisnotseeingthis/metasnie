@@ -20,6 +20,7 @@ CARRY_ON_AFTER = 5
 EXTRA_DIALS = 8
 UNCONFIRMED_PER_MINUTE = 6
 SANITY_EVERY = 30
+ASK_EVERY = 15              # one question about one of the names that Meta doesn't hand out
 NO_ANSWER = "none"
 ANSWERS = {meta.TAKEN: "taken", meta.FREE: "looks free", meta.RATE: "TOO MANY REQUESTS", meta.UNKNOWN: "strange answer",
            NO_ANSWER: "no answer"}
@@ -73,6 +74,7 @@ class Engine:
         self._fires = collections.deque()
         self._picks = collections.deque(maxlen=31)
         self._announced = {}
+        self._asked, self._ask_gap, self._ask_at = {}, ASK_EVERY, 0.0
         self._recent = collections.deque(maxlen=5)
         self._taken = collections.deque(maxlen=12)
         self._last_free = -1e9
@@ -230,6 +232,9 @@ class Engine:
                 self.trace.flush()
             if seconds % SANITY_EVERY == 1 % SANITY_EVERY and not self.paused and self.speed.mode != BLOCKED:
                 self._spawn(self._look_for_a_wall(), self._checks)
+            if loop.time() >= self._ask_at and not self.paused and self.speed.mode != BLOCKED:
+                self._ask_at = loop.time() + self._ask_gap
+                self._spawn(self._ask_if_released(), self._decisions)
             if seconds % 15 == 0:
                 if self.book.reload():
                     self.log(f"list changed, now watching {len(self.book)} names")
@@ -498,15 +503,42 @@ class Engine:
                     return variant
         return None
 
-    async def _handle(self, entry, trusted, moved, seen_at):
+    def _waiting(self):
+        """Names that look free but aren't handed out, except the ones that dropped just now or that we gave up ourselves."""
+        return [e for key in self.book.dead if (e := self.book.entries.get(key)) and key not in self.claimer.left
+                and not self.book.just_freed(key)]
+
+    async def _ask_if_released(self):
+        """The name of a banned account has no page, so only Meta's own name check can tell when it's released."""
+        names = [e for e in self._waiting() if e.key not in self._handling
+                 and (self.book.due(e.key) or not self.book.dead[e.key].get("false_hope"))]
+        if not names or not any(a.tokens for a in self.claimer.accounts):
+            return
+        entry = min(names, key=lambda e: self._asked.get(e.key, 0))
+        self._asked[entry.key] = time.monotonic()
+        status = await self.claimer.validate(entry.name)
+        self._ask_gap = ASK_EVERY if status else min(2 * self._ask_gap, 900)
+        dead = self.book.dead.get(entry.key)
+        if not status or not dead or entry.key in self._handling:
+            return
+        if status not in CLAIMABLE:
+            dead.pop("false_hope", None)
+            return
+        if not dead.get("false_hope"):
+            dead.update(tries=0, false_hope=True)
+            self.log(f"Meta says {entry.name} is available now, trying to claim it")
+        self._handling.add(entry.key)
+        await self._handle(entry, True, False, time.perf_counter(), released=True)
+
+    async def _handle(self, entry, trusted, moved, seen_at, released=False):
         try:
-            await self._decide(entry, trusted, moved, seen_at)
+            await self._decide(entry, trusted, moved, seen_at, released)
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError, DamagedFile) as e:
             self.log(f"{entry.name}: {type(e).__name__}: {e}", "err")
         finally:
             self._handling.discard(entry.key)
 
-    async def _decide(self, entry, trusted, moved, seen_at):
+    async def _decide(self, entry, trusted, moved, seen_at, released):
         name, sniping = entry.name, bool(self.cfg.get("snipe_mode"))
         if not (trusted and sniping) and not await self._is_real(entry):
             return
@@ -515,12 +547,13 @@ class Engine:
         gone = holder and self._spawn(self.claimer.let_go(holder, entry.key), self._decisions)
         if holder and (self.claimer.just_won(holder) or not sniping) and not await gone:
             return
-        if sniping and dead and not self.book.just_freed(entry.key):
+        if sniping and dead and not released and not self.book.just_freed(entry.key):
             status = await self.claimer.validate(name)
             if status and status not in CLAIMABLE:
                 return await self._not_claimable(entry, moved, WHY_NOT.get(status, status))
         if sniping:
-            result = await self.claimer.claim(name, seen_at, None if moved else 0, gentle=dead, patience=5.0 if moved else 60.0)
+            result = await self.claimer.claim(name, seen_at, None if moved or released else 0, gentle=dead and not released,
+                                              patience=5.0 if moved else 60.0)
             if result.kind == meta.WON:
                 return self._won(entry, result)
             if trusted and not await self._is_real(entry):
@@ -732,6 +765,10 @@ class Engine:
         if not dead:
             return "It's on your list and gets checked all the time."
         since, again = (time.strftime("%b %d %H:%M", time.localtime(dead[k])) for k in ("since", "next"))
+        waiting = self._waiting()
+        if entry in waiting and not dead.get("false_hope"):
+            return (f"It's on your list. Nobody has it since {since} or longer, but Meta hasn't released it. The tool asks Meta "
+                    f"about it every {short(ASK_EVERY * len(waiting))} and claims it when it's released.")
         return f"It's on your list. The tool couldn't get it {dead['tries']} times since {since} and tries again after {again}."
 
     # ---- numbers for the screen and the reports

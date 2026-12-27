@@ -850,6 +850,45 @@ class Live(unittest.IsolatedAsyncioTestCase):
         await self.until(lambda: dead["tries"] == 2)
         self.assertEqual(self.meta.claims, [])
 
+    async def wait_for_release(self, *banned):
+        """These names have looked free for ages, but Meta doesn't hand them out."""
+        patch = mock.patch.object(engine, "ASK_EVERY", 0.1)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.meta.refused.update(banned)
+        await self.launch(extra=banned, accounts=(("1", "mine"), ("2", "spare")))
+        self.drop(*banned)
+        await self.until(lambda: all(name in self.engine.book.dead for name in banned) and not self.engine._handling)
+        for name in banned:
+            self.engine.book.dead[name] = {"since": 0, "tries": 20, "next": time.time() + 9999, "last": time.time()}
+        self.engine.book.arrange()
+        self.meta.asked.clear()
+        self.meta.claims.clear()
+
+    async def test_the_name_of_a_banned_account_is_claimed_soon_after_meta_releases_it(self):
+        await self.wait_for_release("ghost", "ghoul")
+        await self.until(lambda: len(self.meta.asked) >= 4)
+        self.assertEqual({name for _, name in self.meta.asked[:2]}, {"ghost", "ghoul"})
+        self.assertEqual({pid for pid, _ in self.meta.asked[:2]}, {"1", "2"})
+        self.assertEqual(self.meta.claims, [])
+        self.assertIn("Meta hasn't released it", self.engine._what_we_do("ghost", self.engine.book.entries["ghost"]))
+        self.meta.refused.discard("ghoul")
+        await self.until(lambda: self.engine.claimed == 1, 5)
+        self.assertEqual(self.on(), {"1": "mine", "2": "ghoul"})
+        self.assertNotIn("ghoul", self.engine.book.dead)
+
+    async def test_a_name_that_is_only_said_to_be_available_is_not_fired_at_all_the_time(self):
+        await self.wait_for_release("ghost")
+        self.meta.claim_reply["*"] = REFUSED
+        self.meta.refused.clear()
+        await self.until(lambda: self.engine.book.dead["ghost"]["tries"] == 1, 10)
+        fired = len(self.meta.claims)
+        await asyncio.sleep(2.5)
+        self.assertEqual((len(self.meta.claims), len(self.says("available now"))), (fired, 1))
+        self.meta.claim_reply.clear()
+        self.engine.book.dead["ghost"]["next"] = 0
+        await self.until(lambda: self.engine.claimed == 1, 5)
+
     async def test_an_account_without_a_name_from_the_list_goes_first(self):
         await self.launch(accounts=(("1", "name1"), ("2", "spare")))
         self.drop("name3")
