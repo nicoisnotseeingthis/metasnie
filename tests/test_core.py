@@ -542,7 +542,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
         await self.begin()
 
     def rest(self, seconds):
-        patch = mock.patch.multiple(claims, REST=seconds, HANDS_OFF=seconds)
+        patch = mock.patch.multiple(claims, REST=seconds, LET_GO=seconds)
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -733,9 +733,8 @@ class Live(unittest.IsolatedAsyncioTestCase):
         await self.engine.close()
         self.rename_by_hand("1", "temporary")
         await self.begin()
-        self.assertIn("name1", self.engine.claimer.left)
-        await asyncio.sleep(0.4)
-        self.assertEqual(self.meta.claims, [])
+        await self.until(lambda: self.engine.claimed == 1)
+        self.assertIn(self.on(), ({"1": "temporary", "2": "name1"}, {"1": "name1", "2": "spare"}))
 
     async def test_when_all_accounts_just_got_a_name_the_rest_is_reported_and_left_alone(self):
         await self.launch()
@@ -752,17 +751,56 @@ class Live(unittest.IsolatedAsyncioTestCase):
             await self.until(lambda: all(self.engine.book.dead[k]["tries"] > n for k, n in tries.items()))  # noqa: B023
         self.assertEqual((self.on()["1"], self.engine.claimed, self.engine.found), (got, 1, 2))
 
-    async def test_a_name_changed_by_hand_is_not_snatched_away(self):
+    async def test_a_name_dropped_by_hand_is_taken_back_at_once_by_a_spare_account(self):
         await self.launch(accounts=(("1", "name1"), ("2", "spare")))
+        for holder, other in (("1", "2"), ("2", "1"), ("1", "2")):
+            claimed, dropped = self.engine.claimed, time.monotonic()
+            self.rename_by_hand(holder, f"temporary{claimed}")
+            await self.until(lambda: self.engine.claimed > claimed)     # noqa: B023
+            self.assertLess(time.monotonic() - dropped, 1.5)
+            self.assertEqual(self.on(), {holder: f"temporary{claimed}", other: "name1"})
+        self.assertEqual({n for _, _, n in self.meta.claims}, {"name1"})
+        self.assertNotIn("name1", self.engine.claimer.left)
+
+    async def test_the_account_that_dropped_a_name_takes_it_back_when_no_other_is_spare(self):
+        await self.launch(accounts=(("1", "name1"), ("2", "name2")))
         self.rename_by_hand("1", "temporary")
+        await self.until(lambda: self.engine.claimed == 1)
+        self.assertEqual(self.on(), {"1": "name1", "2": "name2"})
+
+    async def test_accounts_with_names_from_the_list_do_not_take_back_a_dropped_one(self):
+        await self.launch(accounts=(("1", "name1"), ("2", "name2")))
+        self.rename_by_hand("1", "name3")       # like the other copy of the tool does it
+        await self.until(lambda: "name1" in self.engine.book.dead)
         await asyncio.sleep(0.4)
-        await self.engine.claimer.refresh(self.engine.claimer.accounts[0])
-        self.assertIn("name1", self.engine.claimer.left)
-        await asyncio.sleep(0.4)
-        self.assertEqual((self.meta.claims, self.engine.found), ([], 0))
-        self.rename_by_hand("2", "name1")
-        await self.engine.claimer.refresh(self.engine.claimer.accounts[1])
-        self.assertEqual(set(self.engine.claimer.left), {"spare"})
+        self.assertEqual((self.on(), self.meta.claims, self.engine.found), ({"1": "name3", "2": "name2"}, [], 0))
+
+    async def test_a_name_we_still_have_is_left_alone_when_its_page_is_missing_for_a_moment(self):
+        await self.launch(accounts=(("1", "plain"), ("2", "spare")))
+        self.drop("name1")
+        await self.until(lambda: self.engine.claimed == 1 and self.meta.hooks)
+        shots = len(self.meta.claims)
+        self.drop("name1")
+        await asyncio.sleep(1)
+        self.meta.taken.add("name1")
+        await asyncio.sleep(0.3)
+        self.assertEqual((len(self.meta.claims), self.engine.found, "name1" in self.engine.book.dead), (shots, 0, False))
+
+    async def test_a_name_that_changed_elsewhere_is_noticed_soon(self):
+        with mock.patch.object(claims, "WARM_EVERY", 0.1):
+            await self.launch(accounts=(("1", "plain"), ("2", "spare")))
+            for pid, name in (("1", "name1"), ("2", "name2")):
+                self.meta.account(pid, name)
+            await self.until(lambda: [a.name for a in self.engine.claimer.accounts] == ["name1", "name2"])
+
+    async def test_our_own_name_in_other_capitals_is_not_claimed_over_and_over(self):
+        await self.launch(accounts=(("1", "COOL"), ("2", "spare")), extra=("Cool",))
+        self.drop("Cool")
+        await self.until(lambda: self.engine.renamed)
+        shots = len(self.meta.claims)
+        await asyncio.sleep(0.6)
+        self.assertEqual((self.on(), len(self.meta.claims), self.engine.found), ({"1": "COOL", "2": "spare"}, shots, 0))
+        self.assertEqual(self.engine.book.entries["cool"].name, "COOL")
 
     async def test_the_same_profile_added_twice_is_used_once(self):
         self.meta.account("1", "mine")
@@ -1005,7 +1043,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.assertIn("name5: taken\n   It's on your list and gets checked all the time.", text)
         self.assertIn("COOL: taken", text)
         self.assertIn("stranger: AVAILABLE\n   It's not on your list, so the tool doesn't watch it.", text)
-        self.assertIn("mine: taken\n   One of your accounts has it", text)
+        self.assertIn("mine: taken\n   account 1 has it.", text)
         self.meta.mode = "wall"
         said = await self.look("stranger")
         self.assertIn("Meta is limiting this machine", said[0])

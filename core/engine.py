@@ -8,7 +8,7 @@ import time
 import aiohttp
 
 from . import config, meta
-from .claims import Claimer, wait_until
+from .claims import NO_ACCOUNT, Claimer, wait_until
 from .discord import Discord
 from .lines import BREATHER, Lines
 from .names import Entry, NameBook
@@ -409,7 +409,7 @@ class Engine:
             return
         if self.speed.mode == BLOCKED or entry.key in self._handling or not self.book.due(entry.key):
             return
-        if entry.key in self.claimer.own_names():
+        if self.claimer.swapping(entry.key):
             return
         while self._fires and now - self._fires[0] > 60:
             self._fires.popleft()
@@ -511,7 +511,10 @@ class Engine:
         if not (trusted and sniping) and not await self._is_real(entry):
             return
         why, dead = "", entry.key in self.book.dead
-        known = sniping and entry.key in self.claimer.left
+        holder = self.claimer.holder(entry.key)
+        gone = holder and self._spawn(self.claimer.let_go(holder, entry.key), self._decisions)
+        if holder and (self.claimer.just_won(holder) or not sniping) and not await gone:
+            return
         if sniping and dead and not self.book.just_freed(entry.key):
             status = await self.claimer.validate(name)
             if status and status not in CLAIMABLE:
@@ -522,6 +525,10 @@ class Engine:
                 return self._won(entry, result)
             if trusted and not await self._is_real(entry):
                 return
+            if holder and result.kind == NO_ACCOUNT and await gone:     # so that account can take it back itself
+                result = await self.claimer.claim(name, seen_at)
+                if result.kind == meta.WON:
+                    return self._won(entry, result)
             why = result.detail
             if result.kind in (meta.REJECTED, meta.LATER):
                 return await self._not_claimable(entry, moved, why)
@@ -531,10 +538,11 @@ class Engine:
         status = await self.claimer.validate(name)
         if status and status not in CLAIMABLE:
             return await self._not_claimable(entry, moved, WHY_NOT.get(status, status), searched=True)
+        known = sniping and entry.key in self.claimer.left      # nothing new if we gave it up ourselves
         if sniping and not known:
             self.claimer.skip(entry.key)
         self._set_aside(entry, moved)
-        if not known:       # nothing new if we gave it up ourselves
+        if not known:
             self._announce(entry, why)
 
     def _set_aside(self, entry, moved):
@@ -618,7 +626,14 @@ class Engine:
 
     async def claim_now(self, name, seconds=0.0, interval=0.1):
         rounds = int(seconds / interval) if seconds else None
-        result = await self.claimer.claim(name, None, rounds, interval if seconds else None, by_hand=True)
+        key = name.lower()
+        busy = key in self._handling
+        self._handling.add(key)     # or the watcher would take the name for another account in between
+        try:
+            result = await self.claimer.claim(name, None, rounds, interval if seconds else None, by_hand=True)
+        finally:
+            if not busy:
+                self._handling.discard(key)
         if result.kind != meta.WON:
             return f"{name}: not claimed ({result.detail})"
         self.claimed += 1
@@ -708,8 +723,9 @@ class Engine:
         return f"its page looks free, but Meta's own name check says: {WHY_NOT.get(says, says)}. So nobody can claim it right now"
 
     def _what_we_do(self, key, entry):
-        if key in self.claimer.own_names():
-            return "One of your accounts has it or let go of it a few minutes ago, so the tool leaves it alone."
+        holder = self.claimer.holder(key)
+        if holder:
+            return f"{holder.nick} has it."
         if not entry:
             return "It's not on your list, so the tool doesn't watch it."
         dead = self.book.dead.get(key)
