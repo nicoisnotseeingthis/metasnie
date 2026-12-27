@@ -15,7 +15,7 @@ RETRY_MOVED = (2, 4, 8, 15, 30, 60, 120, 300, 900, 1800, 3600, 3 * 3600, 6 * 360
 
 
 class Entry:
-    __slots__ = ("name", "key", "path", "busy", "last", "state", "seen_taken", "turn")
+    __slots__ = ("name", "key", "path", "busy", "last", "state", "seen_taken", "noticed", "turn")
 
     def __init__(self, name):
         self.key = name.lower()
@@ -24,6 +24,7 @@ class Entry:
         self.state = None
         self.turn = 0
         self.seen_taken = -1e9
+        self.noticed = 1e9
         self.rename(name)
 
     def rename(self, name):
@@ -115,6 +116,9 @@ class NameBook:
     @property
     def hot_count(self):
         return len(self._hot)
+
+    def is_hot(self, entry):
+        return entry in self._hot
 
     def hot_seconds(self, per_second):
         return max(HOT_GAP, len(self._hot) / (per_second * HOT_SHARE)) if self._hot and per_second else None

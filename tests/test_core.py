@@ -2,6 +2,7 @@ import asyncio
 import heapq
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -635,8 +636,24 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.meta.pages_down = True
         self.meta.taken.discard("name7")
         await self.until(lambda: self.meta.hooks)
-        self.assertIn("didn't load", self.meta.hooks[0]["embeds"][0]["fields"][1]["value"])
+        self.assertIn("didn't load", self.meta.hooks[0]["embeds"][0]["fields"][-1]["value"])
         self.assertEqual(self.store.load()[0]["username"], "name7")
+
+    async def test_the_message_about_a_claim_says_how_fast_it_was(self):
+        self.meta.claim_delay = 0.12
+        await self.launch()
+        await self.until(lambda: self.engine.snapshot()["pass_seconds"])
+        with mock.patch.dict(os.environ, {"RUNS_ON": "VPS"}):
+            self.drop("name7")
+            await self.until(lambda: self.meta.hooks)
+        fields = {f["name"]: f["value"] for f in self.meta.hooks[0]["embeds"][0]["fields"]}
+        self.assertEqual((fields["Claimed by"], fields["Account"]), ("**VPS**", "`account 1`"))
+        self.assertRegex(fields["Checking"], r"^\*\*[1-9]\d* names/s\*\*\nanswers in \d+ms\nthis name every ")
+        self.assertRegex(fields["Noticed"], r"^at most \*\*\d+ms\*\*")
+        took, sent = (int(n) for n in re.findall(r"(\d+)ms", fields["Claiming"]))
+        self.assertTrue(120 <= took < 400 and sent < 60, fields["Claiming"])
+        self.assertTrue(self.says(f"CLAIMED name7 on account 1 (name7), which gave up mine for it, {took}ms after noticing")
+                        or self.says(f"CLAIMED name7 on account 1 (name7), {took}ms after noticing"))
 
     async def test_an_account_claims_again_without_any_help(self):
         self.rest(0.5)
