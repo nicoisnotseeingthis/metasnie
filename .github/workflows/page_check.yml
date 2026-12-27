@@ -30,20 +30,9 @@ jobs:
                   async def page(path):
                       async with s.get(meta.HORIZON + path, allow_redirects=False) as r:
                           return r.status, r.headers.get("Location", ""), await r.text(errors="replace")
-                  for name in ("entry", "nico"):
+                  for name in ("dan", "entry"):
                       code, where, text = await page(f"/profile/{name}/")
-                      print(name, code, where, "name on page:", meta.parse_username(text))
-                      for word in ("display_name_ignore_block", '"username"', '"profile_id"', '"userID"', '"owner'):
-                          for m in list(re.finditer(re.escape(word), text))[:2]:
-                              print("   ", word, "...", hide(re.sub(r"\s+", " ", text[max(0, m.start() - 170): m.end() + 110])))
-                      ids = {}
-                      for i in re.findall(r"(?<!\d)\d{15,17}(?!\d)", text): ids[i] = ids.get(i, 0) + 1
-                      for i, n in sorted(ids.items(), key=lambda x: -x[1])[:12]:
-                          c, w, other = await page(f"/profile/{i}/")
-                          print("    number", mark(i), "seen", n, "times, its own page:", c, hide(w), meta.parse_username(other) if c == 200 else "")
-                  for _ in range(8):
-                      t0 = time.time()
-                      async with s.head(meta.HORIZON + "/profile/entry/", allow_redirects=False) as r: print(time.strftime("%H:%M:%S"), "entry", r.status, r.headers.get("Location", ""), flush=True)
-                      await asyncio.sleep(3)
+                      print(time.strftime("%H:%M:%S"), name, code, where, meta.parse_username(text) if code == 200 else "",
+                            "profile numbers:", [mark(i) for i in dict.fromkeys(re.findall(r'"profile_id"\s*:\s*"?(\d+)', text))], flush=True)
           asyncio.run(main())
           PY
