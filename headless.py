@@ -1,6 +1,10 @@
 import argparse
 import asyncio
+import contextlib
+import json
 import os
+import re
+import select
 import signal
 import sys
 import threading
@@ -8,15 +12,21 @@ import time
 
 from core import config, report
 from core.engine import Engine
-from core.storage import ROOT, DamagedFile, path_of, write_text
+from core.storage import ROOT, Accounts, DamagedFile, path_of, write_json, write_text
 
 try:
     from uvloop import run
 except ImportError:
     from asyncio import run
+try:
+    import termios
+except ImportError:     # Windows, where main.py has a window for accounts and webhook
+    termios = None
 
 STATUS_EVERY = 30
 SAVE_EVERY = 60
+REPORT_AFTER = 60
+LOOK_EVERY = 300
 TIME_TO_CLOSE = 600
 
 
@@ -33,6 +43,20 @@ def write_creds():
     path = path_of("creds", "creds.json")
     if os.environ.get("CREDS_JSON") and not os.path.exists(path):
         write_text(path, os.environ["CREDS_JSON"], private=True)
+
+
+async def git(*args):
+    p = await asyncio.create_subprocess_exec(
+        "git", "-c", "user.name=bot", "-c", "user.email=bot@users.noreply.github.com", *args, cwd=ROOT,
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        out, err = await asyncio.wait_for(p.communicate(), 60)
+    except asyncio.TimeoutError:
+        p.kill()
+        raise RuntimeError(f"git {args[0]} took too long") from None
+    if p.returncode:
+        raise RuntimeError(f"git {args[0]}: {err.decode(errors='replace').strip()[-200:]}")
+    return out.decode(errors="replace").strip()
 
 
 class ListSync:
@@ -61,33 +85,21 @@ class ListSync:
         elif self._timer:
             await asyncio.gather(self._timer, return_exceptions=True)
 
-    async def _git(self, *args, ok=(0,)):
-        p = await asyncio.create_subprocess_exec(
-            "git", "-c", "user.name=bot", "-c", "user.email=bot@users.noreply.github.com", *args, cwd=ROOT,
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
-        try:
-            _, err = await asyncio.wait_for(p.communicate(), 60)
-        except asyncio.TimeoutError:
-            p.kill()
-            raise RuntimeError(f"git {args[0]} took too long") from None
-        if p.returncode not in ok:
-            raise RuntimeError(f"git {args[0]}: {err.decode(errors='replace').strip()[-200:]}")
-        return p.returncode
-
     async def push(self):
         count, self.changes = self.changes, 0
         try:
-            await self._git("add", "--", *(f for f in self.files if os.path.exists(path_of(f))))
-            if await self._git("diff", "--cached", "--quiet", ok=(0, 1)) == 0:
+            await git("add", "--", *(f for f in self.files if os.path.exists(path_of(f))))
+            if not await git("diff", "--cached", "--name-only"):
                 return
-            await self._git("commit", "-q", "-m", "update list")
+            await git("commit", "-q", "-m", "update list")
             for attempt in range(3):
                 try:
-                    await self._git("pull", "-q", "--rebase", "--autostash", "origin", self.branch)
-                    await self._git("push", "-q", "origin", f"HEAD:{self.branch}")
+                    await git("pull", "-q", "--rebase", "--autostash", "origin", self.branch)
+                    await git("push", "-q", "origin", f"HEAD:{self.branch}")
                     break
                 except RuntimeError:
-                    await self._git("rebase", "--abort", ok=range(256))
+                    with contextlib.suppress(RuntimeError):
+                        await git("rebase", "--abort")
                     if attempt == 2:
                         raise
                     await asyncio.sleep(3)
@@ -105,6 +117,7 @@ class Runner:
         self.sync = None
         if os.environ.get("GITHUB_ACTIONS"):
             self.sync = ListSync([config.list_path(self.cfg), config.list_path(self.cfg, "priority_list")])
+        self._news = None
         self._mark = self._begin = time.monotonic()
 
     def on_event(self, kind, **info):
@@ -129,10 +142,10 @@ class Runner:
             say(f"could not save stats: {e}", "warn")
 
     def post_report(self):
-        embed = self.stats.embed(self.engine.snapshot())
+        snap = self.engine.snapshot()
         say(" | ".join(f"{f['name']}: {f['value']}".replace("\n", ", ").replace("*", "").replace("`", "")
-                       for f in embed["fields"]), "report")
-        self.engine.discord.post(embed)
+                       for f in self.stats.embed(snap, "nick")["fields"]), "report")
+        self.engine.discord.post(self.stats.embed(snap))
         self.stats.reset()
 
     async def run(self):
@@ -149,14 +162,33 @@ class Runner:
                 say("Discord alerts are on, but no webhook is set. Put it in WEBHOOK_URL or secrets.json", "warn")
             if not await self.engine.start():
                 return 1
+            if os.environ.get("RUNS_ON"):
+                self._news = asyncio.ensure_future(self._look_for_news(stop))
             await self._watch(stop, limit)
         finally:
+            if self._news:
+                self._news.cancel()
             self.count()
             await self.engine.close()
             self.count()
             if self.sync:
                 await self.sync.close()
         return 0
+
+    async def _look_for_news(self, stop):
+        """run.sh gets whatever is new on GitHub and starts the tool again with it."""
+        try:
+            known = await git("rev-parse", "@{u}")
+            while await git("rev-parse", "@{u}") == known:
+                await asyncio.sleep(LOOK_EVERY)
+                try:
+                    await git("fetch", "-q")
+                except RuntimeError as e:
+                    say(f"could not look for updates: {e}", "warn")
+        except (OSError, RuntimeError) as e:
+            return say(f"no automatic updates here: {e}", "warn")
+        say("something changed on GitHub, starting again with it")
+        stop.set()
 
     async def _watch(self, stop, limit):
         seconds, report_now = 0, bool(os.environ.get("REPORT_NOW"))
@@ -172,7 +204,7 @@ class Runner:
                 say(report.status_line(self.engine.snapshot()), "stats")
             if seconds % SAVE_EVERY == 0:
                 self.count()
-            if seconds >= 10 and (report_now or self.stats.due(self.cfg["report_hours"])):
+            if seconds >= REPORT_AFTER and (report_now or self.stats.due(self.cfg["report_hours"])):
                 report_now = False
                 self.count()
                 self.post_report()
@@ -190,23 +222,100 @@ async def check():
     return 1 if failed else 0
 
 
+@contextlib.contextmanager
+def unseen(fd):
+    """Doesn't show what is typed or pasted, so it can't end up in a screenshot. Long lines are fine this way too."""
+    before, quiet = termios.tcgetattr(fd), termios.tcgetattr(fd)
+    quiet[3] &= ~(termios.ECHO | termios.ICANON)
+    termios.tcsetattr(fd, termios.TCSANOW, quiet)
+    try:
+        yield
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, before)
+
+
+def pasted(fd, whole=bool):
+    """A text with several lines arrives in pieces, so this waits a moment for more until it is a whole one."""
+    text = b""
+    while not text.endswith((b"\n", b"\r")) or not whole(text) and select.select([fd], [], [], 1)[0]:
+        piece = os.read(fd, 65536)
+        if not piece:
+            raise EOFError
+        text += piece
+    while select.select([fd], [], [], 0.3)[0] and os.read(fd, 65536):
+        pass
+    return text.decode(errors="replace").strip()
+
+
+def is_json(text):
+    try:
+        return not text.strip() or bool(json.loads(text))
+    except ValueError:
+        return False
+
+
+def save_webhook(text):
+    if not re.fullmatch(r"https://\S*discord(app)?\.com/api/\S*webhooks/\d+/\S+", text):
+        raise ValueError
+    write_json(config.SECRETS, {"webhook_url": text}, private=True)
+    return "Webhook saved."
+
+
+def save_accounts(text):
+    store = Accounts()
+    rows = store.tidy(json.loads(text))
+    if not rows:
+        raise ValueError
+    store.save(rows)
+    return f"{len(rows)} saved: " + ", ".join(str(r["label"] or r["username"] or r["PROFILE_ID"]) for r in rows)
+
+
+def setup():
+    """Asks for the webhook and the accounts and saves them on this machine."""
+    questions = (("your Discord webhook", "It starts with https://discord.com/api/webhooks/", bool, save_webhook),
+                 ("your accounts, the same text as in the GitHub secret CREDS_JSON",
+                  "It starts with [ and has PROFILE_ID and fs in it", is_json, save_accounts))
+    fd = sys.stdin.fileno()
+    if not os.isatty(fd):
+        print("This only works in a terminal.")
+        return 1
+    with unseen(fd):
+        print("You won't see what you paste, that's on purpose. Press Enter without pasting to skip a step.")
+        for what, hint, whole, save in questions:
+            print(f"\nPaste {what}, then press Enter:", flush=True)
+            while text := pasted(fd, whole):
+                try:
+                    print(save(text), flush=True)
+                    break
+                except (DamagedFile, ValueError):
+                    print(f"That doesn't look right. {hint}. Please paste it again:", flush=True)
+            else:
+                print("Skipped, nothing changed.", flush=True)
+    return 0
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="replace")
     parser = argparse.ArgumentParser(description="Watches the name list without a window.")
     parser.add_argument("--check", action="store_true", help="test logins, connection and webhook, then exit")
+    if termios:
+        parser.add_argument("--setup", action="store_true", help="add webhook and accounts, then exit")
+    args = parser.parse_args()
     limit = int(os.environ.get("MAX_RUNTIME") or 0)
     if limit:       # the next run on GitHub can't start before this one has ended
         timer = threading.Timer(limit + TIME_TO_CLOSE, leave_anyway)
         timer.daemon = True
         timer.start()
     try:
-        return run(check() if parser.parse_args().check else Runner().run())
+        if termios and args.setup:
+            return setup()
+        return run(check() if args.check else Runner().run())
     except DamagedFile as e:
         say(f"{e}. Fix or delete that file, nothing was changed.", "err")
         return 2
-    except KeyboardInterrupt:
-        return 0
+    except (KeyboardInterrupt, EOFError):
+        return 1 if termios and args.setup else 0
 
 
 if __name__ == "__main__":

@@ -72,7 +72,7 @@ def rename_in_list(path, old, new):
 
 
 class Accounts:
-    FIELDS = {"username": None, "sniped": None, "rate_limited": False,
+    FIELDS = {"label": None, "email": None, "username": None, "sniped": None, "rate_limited": False,
               "rate_limited_since": None, "sniper_enabled": True, "locked": False}
 
     def __init__(self, path=None):
@@ -92,7 +92,9 @@ class Accounts:
         write_json(self.history_path, {"held": held, "left": dict(sorted(left.items(), key=lambda row: row[1])[-200:])})
 
     def load(self):
-        data = read_json(self.path, [])
+        return self.tidy(read_json(self.path, []))
+
+    def tidy(self, data):
         if not isinstance(data, list):
             raise DamagedFile("creds.json must be a list of accounts")
         rows = []

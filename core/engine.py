@@ -67,7 +67,7 @@ class Engine:
     def emit(self, kind, **info):
         if kind == "login" and self.discord:
             self.discord.problem("Account login expired",
-                                 f"`{info['account']}` can't claim until you add a fresh fs token.")
+                                 f"`{info['contact']}` can't claim until you add a fresh fs token.")
         self._emit(kind, **info)
 
     def log(self, text, tag="info"):
@@ -525,7 +525,7 @@ class Engine:
         self.log(self._report_win(entry.name, result), "available")
 
     def _report_win(self, name, result):
-        self.discord.claimed(name, result.account.label, result.verified, result.gave_up)
+        self.discord.claimed(name, result.account.contact, result.verified, result.gave_up)
         self._emit("claimed", name=name, account=result.account.label)
         text = f"CLAIMED {name} on {result.account.label}"
         if result.gave_up:
@@ -633,7 +633,8 @@ class Engine:
             "cooldowns": self.claimer.cooldowns if self.claimer else 0,
             "false_wins": self.claimer.false_wins if self.claimer else 0,
             "react_ms": shots[len(shots) // 2] if shots else None,
-            "accounts": [{"id": a.id, "number": a.number, "name": a.name, "status": self.claimer.status(a),
+            "accounts": [{"id": a.id, "number": a.number, "nick": a.nick, "contact": a.contact, "name": a.name,
+                          "status": self.claimer.status(a),
                           "enabled": a.enabled}
                          for a in self.claimer.accounts] if self.claimer else [],
         }
