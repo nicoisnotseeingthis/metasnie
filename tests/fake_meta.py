@@ -32,6 +32,8 @@ class FakeMeta:
         self.mode = "normal"            # "bounce" = every name looks free, "silent" = no answers, "busy" = HTTP 429
         self.quota = None               # requests left before it goes silent
         self.delay = self.claim_delay = 0.0
+        self.page_work = 0.0            # seconds a connection stays busy after the answer to a HEAD, like the real one
+        self._busy_until = collections.Counter()
         self.opens = {}                 # name -> when Meta starts to hand it out, even if it looks free before that
         self.handover = 0.0             # seconds a claim takes. Others for that name hear "try again later" meanwhile
         self.going_through = set()
@@ -87,8 +89,10 @@ class FakeMeta:
             self.quota -= 1
         if self.mode == "silent" or (self.quota is not None and self.quota < 0):
             await asyncio.sleep(60)
-        if self.delay:
-            await asyncio.sleep(self.delay)
+        waiting = self._busy_until[id(request.transport)] - time.perf_counter() if self.page_work else 0
+        if self.delay or waiting > 0:
+            await asyncio.sleep(self.delay + max(0, waiting))
+        self._busy_until[id(request.transport)] = time.perf_counter() + self.page_work
         if self.mode == "busy":
             return web.Response(status=429)
         there = name in self.taken and self.mode != "bounce"

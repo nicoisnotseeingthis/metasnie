@@ -336,6 +336,23 @@ class Connections(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await pool.ask(line, b"/profile/a/", 2), self.GOOD, reply)
             self.assertEqual((self.connections, len(pool)), (expected, expected == 1), reply)
 
+    async def test_the_connection_that_rested_longest_goes_first(self):
+        async def talk(reader, writer, n):
+            while await reader.readuntil(b"\r\n\r\n"):
+                writer.write(self.REPLY)
+        pool = await self.serve(talk)
+        first, second = await pool.dial(), await pool.dial()
+        for line in (first, second):
+            await pool.ask(line, b"/profile/a/", 2)
+        self.assertIsNone(pool.take(5))
+        first.free_since -= 10
+        self.assertIs(pool.take(5), first)
+        pool.give_back(first, used=False)
+        self.assertIs(pool.take(5), first)
+        pool.give_back(first)
+        self.assertIsNone(pool.take(5))
+        self.assertEqual([pool.take(), pool.take(), pool.take()], [second, first, None])
+
     async def test_what_is_sent(self):
         seen = []
 
@@ -513,9 +530,15 @@ class Live(unittest.IsolatedAsyncioTestCase):
 
     async def test_checks_share_a_few_connections(self):
         await self.launch(count=200)
-        await self.until(lambda: self.engine.checks > 600)
-        self.assertLessEqual(self.engine.lines.opened, 64)
+        await self.until(lambda: self.engine.checks > 1000)
+        self.assertLess(self.engine.lines.opened, 300)
         self.assertEqual(self.engine.lost, 0)
+
+    async def test_no_check_waits_for_what_is_left_of_the_one_before(self):
+        self.meta.page_work = 0.2
+        await self.launch(count=200)
+        await self.until(lambda: self.engine.checks > 1000)
+        self.assertLess(self.engine.snapshot()["p50"], 150)
 
     async def test_running_out_of_new_connections_does_not_slow_down_the_open_ones(self):
         await self.launch(count=200)
@@ -540,9 +563,9 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.engine.lines._open = no_network
         for line in list(self.engine.lines._all):
             line.transport.abort()
-        before = self.engine.checks
+        before = self.engine.lost
         await self.until(lambda: self.engine.snapshot()["mode"] == speed.LIMITED)
-        self.assertLess(self.engine.checks - before, 400)
+        self.assertLess(self.engine.lost - before, 400)
         self.assertEqual(len(self.says("can't connect to Meta")), 1)
         self.engine.lines._open = works
         await self.until(lambda: self.engine.snapshot()["mode"] == speed.OPEN, 15)
@@ -844,6 +867,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
             self.drop("name3")
             await self.until(lambda: self.engine.claimer.false_wins >= 3)
         self.assertEqual([self.engine.claimer.status(a) for a in self.engine.claimer.accounts], ["ready", "ready"])
+        self.meta.taken.add("name3")
         self.meta.claim_reply.clear()
         self.drop("name4")
         await self.until(lambda: "name4" in self.on().values())

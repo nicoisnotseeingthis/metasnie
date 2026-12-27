@@ -1,4 +1,5 @@
 import asyncio
+import collections
 import re
 import socket
 import struct
@@ -12,6 +13,7 @@ import aiohappyeyeballs
 # open after all, the other addresses that Meta's DNS gave help out.
 
 IDLE_SECONDS = 50
+BREATHER = 0.25     # Meta works on a page for ~0.1s after it answered a HEAD. The next question on that line has to wait
 LOOKUP_SECONDS = 5
 REMEMBER_SECONDS = 1200
 _reply = re.compile(rb"HTTP/1\.([01]) (\d{3})")
@@ -70,21 +72,22 @@ class Lines:
         fields = {"Host": url.netloc, **headers, "Accept": "*/*"}
         self._fields = (" HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in fields.items())).encode()
         self._cookies, self._rest = {}, self._fields + b"\r\n"
-        self._idle, self._all = [], set()
+        self._idle, self._all = collections.deque(), set()
         self._known, self._lookup, self._looked_at = {}, None, 0.0
         self.opened = 0
 
     def __len__(self):
         return sum(line.open for line in self._all)
 
-    def take(self):
-        """An open line that has nothing to do, most recently used first."""
+    def take(self, rest=0.0):
+        """The open line that has rested longest, if that was long enough."""
         now = asyncio.get_running_loop().time()
         while self._idle:
-            line = self._idle.pop()
-            if line.open and now - line.free_since < IDLE_SECONDS:
-                return line
-            self.drop(line)
+            line = self._idle[0]
+            rested = now - line.free_since
+            if line.open and rested < IDLE_SECONDS:
+                return self._idle.popleft() if rested >= rest else None
+            self.drop(self._idle.popleft())
 
     def drop(self, line):
         self._all.discard(line)
@@ -141,12 +144,14 @@ class Lines:
         where = _location.search(head)
         return code, where[1].decode("latin-1").strip() if where else ""
 
-    def give_back(self, line):
-        if line.open:
+    def give_back(self, line, used=True):
+        if not line.open:
+            self._all.discard(line)
+        elif used:
             line.free_since = asyncio.get_running_loop().time()
             self._idle.append(line)
         else:
-            self._all.discard(line)
+            self._idle.appendleft(line)
 
     def _keep_cookies(self, head):
         """Meta should see one visitor who comes back, not a new one for every check."""
