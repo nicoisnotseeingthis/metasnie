@@ -142,10 +142,10 @@ class Runner:
             say(f"could not save stats: {e}", "warn")
 
     def post_report(self):
-        embed = self.stats.embed(self.engine.snapshot())
+        snap = self.engine.snapshot()
         say(" | ".join(f"{f['name']}: {f['value']}".replace("\n", ", ").replace("*", "").replace("`", "")
-                       for f in embed["fields"]), "report")
-        self.engine.discord.post(embed)
+                       for f in self.stats.embed(snap, "nick")["fields"]), "report")
+        self.engine.discord.post(self.stats.embed(snap))
         self.stats.reset()
 
     async def run(self):
@@ -267,7 +267,7 @@ def save_accounts(text):
     if not rows:
         raise ValueError
     store.save(rows)
-    return f"{len(rows)} account{'s' if len(rows) > 1 else ''} saved."
+    return f"{len(rows)} saved: " + ", ".join(str(r["label"] or r["username"] or r["PROFILE_ID"]) for r in rows)
 
 
 def setup():

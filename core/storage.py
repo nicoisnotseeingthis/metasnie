@@ -72,7 +72,7 @@ def rename_in_list(path, old, new):
 
 
 class Accounts:
-    FIELDS = {"username": None, "sniped": None, "rate_limited": False,
+    FIELDS = {"label": None, "email": None, "username": None, "sniped": None, "rate_limited": False,
               "rate_limited_since": None, "sniper_enabled": True, "locked": False}
 
     def __init__(self, path=None):

@@ -76,7 +76,7 @@ class Stats:
     def due(self, hours):
         return self.wall() - self.data["since"] >= hours * 3600
 
-    def embed(self, snap):
+    def embed(self, snap, who="contact"):
         d = self.data
         age = max(self.wall() - d["since"], d["runtime"], 1.0)
         ran = max(d["runtime"], 1.0)
@@ -103,7 +103,7 @@ class Stats:
             ("Claiming", claims, False),
         ]
         if snap["accounts"]:
-            rows = [f"{a['number']}. `{a['name'] or a['id'][:8]}` {a['status']}" for a in snap["accounts"]]
+            rows = [f"{a[who]}: `{a['name'] or a['id'][:8]}` {a['status']}" for a in snap["accounts"]]
             fields.append(("Accounts", "\n".join(rows)[:1000], False))
         return {"title": f"Update \u2014 last {duration(age)}", "color": COLORS["update"],
                 "fields": [{"name": n, "value": v, "inline": i} for n, v, i in fields]}

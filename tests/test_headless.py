@@ -31,7 +31,8 @@ class Report(unittest.TestCase):
         self.snap = {"checks": 100, "lost": 2, "shots": 3, "cooldowns": 0, "false_wins": 1, "renamed": 1, "mode": "limited",
                      "per_second": 15.0, "pass_seconds": 150.0, "hot": 4, "hot_seconds": 1.1, "names": 2000, "p50": 120.0,
                      "p95": 180.0, "react_ms": 2.0, "paused": False, "found": 0, "claimed": 0,
-                     "accounts": [{"id": "1", "number": 1, "name": "me", "status": "ready"}]}
+                     "accounts": [{"id": "1", "number": 1, "nick": "sniper 1", "contact": "sniper 1 (me@example.com)", "name": "me",
+                                   "status": "ready"}]}
 
     def stats(self):
         return report.Stats(self.path, lambda: self.now)
@@ -51,7 +52,8 @@ class Report(unittest.TestCase):
         self.assertIn("**25%** of the time", fields["Online"])
         self.assertIn("limited 100%", fields["Connection"])
         self.assertIn("`nice`", fields["Claimed"])
-        self.assertIn("1. `me` ready", fields["Accounts"])
+        self.assertEqual(fields["Accounts"], "sniper 1 (me@example.com): `me` ready")
+        self.assertNotIn("me@example.com", str(s.embed(self.snap, "nick")))
         self.assertTrue(all(0 < len(v) <= 1024 for v in fields.values()))
 
     def test_stats_of_the_old_version_and_damaged_files_are_accepted(self):
@@ -144,13 +146,17 @@ class Headless(unittest.IsolatedAsyncioTestCase):
         return any(text in line for line in self.lines)
 
     async def test_claims_reports_and_stops_cleanly(self):
-        await self.begin(script=("-c", "import headless; headless.REPORT_AFTER = 5; headless.main()"), REPORT_NOW="1", RUNS_ON="VPS")
+        creds = json.dumps([{**json.loads(CREDS)[0], "label": "sniper 1", "email": "me@example.com"}])
+        await self.begin(script=("-c", "import headless; headless.REPORT_AFTER = 5; headless.main()"), CREDS_JSON=creds,
+                         REPORT_NOW="1", RUNS_ON="VPS")
         await self.until(lambda: self.said("watching 41 names"))
         self.meta.taken.discard("name3")
         await self.until(lambda: self.said("CLAIMED name3") and len(self.meta.hooks) == 1)
         await self.until(lambda: len(self.meta.hooks) == 2, 16)
-        fields = {f["name"]: f["value"] for f in self.meta.hooks[1]["embeds"][0]["fields"]}
+        claim, fields = ({f["name"]: f["value"] for f in hook["embeds"][0]["fields"]} for hook in self.meta.hooks)
         self.assertIn("`name3`", fields["Claimed"])
+        self.assertEqual(claim["Account"], "`sniper 1 (me@example.com)`")
+        self.assertIn("sniper 1 (me@example.com): `name3` ready", fields["Accounts"])
         self.assertEqual({hook["username"] for hook in self.meta.hooks}, {"Horizon VPS"})
         self.assertTrue(self.said("no automatic updates here"))     # this folder is not a git clone
         self.assertEqual(await self.end(signal.SIGINT), 0)
@@ -160,8 +166,9 @@ class Headless(unittest.IsolatedAsyncioTestCase):
         history = json.loads(self.read("state/history.json"))
         self.assertEqual((history["held"]["1"][0], set(history["left"])), ("name3", {"mine"}))
         output = "\n".join(self.lines)
-        for secret in ("top-secret-token", "/hook"):
+        for secret in ("top-secret-token", "/hook", "me@example.com"):
             self.assertNotIn(secret, output)
+        self.assertTrue(self.said("CLAIMED name3 on sniper 1 (name3)"))
         self.assertNotIn("Traceback", output)
 
     async def test_max_runtime(self):
@@ -223,7 +230,7 @@ class Headless(unittest.IsolatedAsyncioTestCase):
         await paste(hook + "\r", "Paste your accounts")
         await paste('[{"PROFILE_ID": "1", \r', "doesn't look right")
         await paste("[]\r", "doesn't look right")
-        await paste(json.dumps(rows, indent=2).replace("\n", "\r") + "\r\r", "2 accounts saved.")
+        await paste(json.dumps(rows, indent=2).replace("\n", "\r") + "\r\r", "2 saved: me, 2")
         self.assertEqual(await asyncio.wait_for(self.process.wait(), 15), 0)
         self.assertEqual(json.loads(self.read("secrets.json"))["webhook_url"], hook)
         self.assertEqual([(r["PROFILE_ID"], r["fs"]) for r in json.loads(self.read("creds/creds.json"))],

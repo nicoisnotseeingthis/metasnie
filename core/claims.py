@@ -52,10 +52,20 @@ class Account:
     def apply(self, row):
         self.enabled = bool(row["sniper_enabled"]) and not row["locked"]
         self.sniped = row["sniped"]
+        self.nickname, self.email = row["label"], row["email"]
+
+    @property
+    def nick(self):
+        return self.nickname or f"account {self.number}"
 
     @property
     def label(self):
-        return f"account {self.number} ({self.name or self.id[:8]})"
+        return f"{self.nick} ({self.name or self.id[:8]})"
+
+    @property
+    def contact(self):
+        """For Discord only, because everybody can read the logs of a public repository."""
+        return f"{self.nick} ({self.email})" if self.email else self.nick
 
 
 class Claimer:
@@ -136,7 +146,7 @@ class Claimer:
             best[acc.id] = max(twin or acc, acc, key=lambda a: (a.login_ok is True, a.number))
         extra = [a for a in self.accounts if best[a.id] is not a]
         for acc in extra:
-            self._log(f"{acc.label} is the same profile as account {best[acc.id].number}, ignoring the extra entry", "warn")
+            self._log(f"{acc.label} is the same profile as {best[acc.id].nick}, ignoring the extra entry", "warn")
             await acc.session.close()
         self.accounts = [a for a in self.accounts if best[a.id] is a]
         return [a for a in new if a not in extra]
@@ -168,7 +178,7 @@ class Claimer:
             return True
         if status < 500 and status != 429 and acc.login_ok is not False:
             acc.login_ok = False
-            self.emit("login", account=acc.label)
+            self.emit("login", account=acc.label, contact=acc.contact)
         return False
 
     async def _fetch(self, url, timeout=6):
@@ -503,7 +513,7 @@ class Claimer:
             self.false_wins += 1
             acc.name = shown
             self.fakes.setdefault(name.lower(), {})[acc.id] = time.monotonic()
-            return Result(meta.REJECTED, f"Meta said ok, but account {acc.number} still shows {shown}", acc)
+            return Result(meta.REJECTED, f"Meta said ok, but {acc.nick} still shows {shown}", acc)
         acc.sniped, acc.name_is_sure, acc.last_in_line_until = name, True, 0.0
         self._got_name(acc, old)
         self._save(acc)
