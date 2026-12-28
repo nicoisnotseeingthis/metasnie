@@ -1,4 +1,5 @@
 import asyncio
+import collections
 import heapq
 import json
 import os
@@ -177,13 +178,31 @@ class Names(unittest.TestCase):
         self.assertGreaterEqual(got.count("n7"), 35)
         self.assertGreater(len(set(got)), 990)
 
+    def test_a_long_priority_list_leaves_enough_turns_for_all_others(self):
+        rows = [f"n{i}" for i in range(2350)]
+        book = self.book(rows, "\n".join(rows[:400]) + "\n")
+        book.moved("n5")
+        book.moved("n2000")
+        self.picks(book, 20, 500)
+        self.now += 20
+        got = collections.Counter(self.picks(book, 40, 500))
+        gaps = {name: 40 / got[name] for name in rows}
+        self.assertLess(max(gaps["n5"], gaps["n2000"]), 0.3)
+        self.assertLess(max(gaps[n] for n in rows[:400] if n != "n5"), 2.6)
+        self.assertLess(max(gaps[n] for n in rows[400:]), 8.5)
+
+    def test_when_everything_has_priority_nothing_is_forgotten(self):
+        rows = [f"n{i}" for i in range(1000)]
+        got = collections.Counter(self.picks(self.book(rows, "\n".join(rows)), 40, 500))
+        self.assertGreater(min(got[name] for name in rows), 12)
+
     def test_a_name_that_moved_is_remembered_after_a_restart(self):
         book = self.book(["a", "b", "c"])
         book.moved("b")
         book.save()
-        self.assertEqual(self.book(["a", "b", "c"]).hot_count, 1)
+        self.assertEqual(len(self.book(["a", "b", "c"]).hot), 1)
         self.now += 15 * 86400
-        self.assertEqual(self.book(["a", "b", "c"]).hot_count, 0)
+        self.assertEqual(len(self.book(["a", "b", "c"]).hot), 0)
 
     def test_dead_names_back_off_and_survive_a_restart(self):
         book = self.book(["a", "b"])

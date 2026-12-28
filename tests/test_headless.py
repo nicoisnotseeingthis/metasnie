@@ -29,7 +29,7 @@ class Report(unittest.TestCase):
         self.path = os.path.join(self.dir.name, "stats.json")
         self.now = 1000.0
         self.snap = {"checks": 100, "lost": 2, "shots": 3, "cooldowns": 0, "false_wins": 1, "renamed": 1, "mode": "limited",
-                     "per_second": 15.0, "pass_seconds": 150.0, "hot": 4, "hot_seconds": 1.1, "names": 2000, "p50": 120.0,
+                     "per_second": 15.0, "pass_seconds": 150.0, "hot": 4, "hot_seconds": 1.1, "first": 3, "first_seconds": 2.2, "names": 2000, "p50": 120.0,
                      "p95": 180.0, "react_ms": 2.0, "paused": False, "found": 0, "claimed": 0, "too_many": 5,
                      "refused": ["akin"], "answers": {"taken": 95, "rate": 5},
                      "accounts": [{"id": "1", "number": 1, "nick": "sniper 1", "contact": "sniper 1 (me@example.com)", "name": "me",
@@ -75,7 +75,7 @@ class Report(unittest.TestCase):
                          ["Horizon", "Horizon GitHub", "Horizon VPS"])
 
     def test_an_empty_report_is_still_valid(self):
-        empty = {**self.snap, "pass_seconds": None, "hot": 0, "hot_seconds": None, "p50": None, "react_ms": None,
+        empty = {**self.snap, "pass_seconds": None, "hot": 0, "hot_seconds": None, "first": 0, "first_seconds": None, "p50": None, "react_ms": None,
                  "accounts": [], "mode": "full speed"}
         self.assertTrue(all(f["value"] for f in self.stats().embed(empty)["fields"]))
         self.assertIn("whole list every \u2014", report.status_line(empty))

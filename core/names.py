@@ -7,7 +7,8 @@ from .storage import DamagedFile, path_of, read_json, read_names, rename_in_list
 
 HOT_DAYS = 14
 HOT_MAX = 80
-HOT_SHARE = 0.25
+HOT_SHARE = 0.25            # of all checks, for the names that change hands a lot
+FIRST_SHARE = 0.4           # of all checks, for the names on the priority list
 HOT_GAP = 0.25
 DEAD_GAP = 60.0
 RETRY = (60, 300, 900, 3600, 3 * 3600, 6 * 3600)
@@ -32,6 +33,28 @@ class Entry:
         self.path = meta.profile_path(name).encode()
 
 
+class ExtraTurns:
+    """Names that are checked more often than the rest, as long as that takes at most this share of all checks."""
+
+    def __init__(self, share):
+        self.share, self.credit, self.names = share, 0.0, collections.deque()
+
+    def __len__(self):
+        return len(self.names)
+
+    def seconds(self, per_second):
+        return max(HOT_GAP, len(self) / (per_second * self.share)) if self.names and per_second else None
+
+    def next(self, now):
+        self.credit = min(self.credit + self.share, 2.0)
+        for _ in range(len(self) if self.credit >= 1 else 0):
+            e = self.names[0]
+            self.names.rotate(-1)
+            if not e.busy and now - e.last >= HOT_GAP:
+                self.credit -= 1
+                return e
+
+
 class NameBook:
     """Which names to watch, which one to check next, and what past runs taught us about them."""
 
@@ -42,8 +65,10 @@ class NameBook:
         self.entries = {}
         self.moves, self.dead = {}, {}
         self.passes = 0
-        self._all, self._hot, self._retry = [], collections.deque(), []
-        self._i, self._credit, self.picked = 0, 0.0, 0
+        self.hot, self.first = ExtraTurns(HOT_SHARE), ExtraTurns(FIRST_SHARE)
+        self._all, self._retry = [], []
+        self._i = self.picked = 0
+        self._pass_began, self._pass_took = None, 0.0
         self._stamp = None
         self._dirty = False
         self._read_memory()
@@ -103,40 +128,28 @@ class NameBook:
     def hot_keys(self):
         cutoff = self.wall() - HOT_DAYS * 86400
         active = [(len(t), t[-1], k) for k, t in self.moves.items() if t and t[-1] > cutoff]
-        learned = [k for _, _, k in sorted(active, reverse=True)[:HOT_MAX]]
-        return [k for k in dict.fromkeys([*sorted(self.priority), *learned]) if k in self.entries]
+        return [k for _, _, k in sorted(active, reverse=True)[:HOT_MAX] if k in self.entries]
 
     def arrange(self):
         self._all = list(self.entries.values())
         self._i = min(self._i, max(0, len(self._all) - 1))
-        hot = [self.entries[k] for k in self.hot_keys() if k not in self.dead]
-        self._hot = collections.deque(sorted(hot, key=lambda e: e.last))
+        hot = set(self.hot_keys())
+        for group, keys in ((self.hot, hot), (self.first, self.priority - hot)):
+            names = [self.entries[k] for k in keys if k in self.entries and k not in self.dead]
+            group.names = collections.deque(sorted(names, key=lambda e: e.last))
+        self._extra = hot | self.priority
         self._retry = [self.entries[k] for k, d in self.dead.items() if d.get("moving") and k in self.entries]
 
-    @property
-    def hot_count(self):
-        return len(self._hot)
-
-    def is_hot(self, entry):
-        return entry in self._hot
-
-    def hot_seconds(self, per_second):
-        return max(HOT_GAP, len(self._hot) / (per_second * HOT_SHARE)) if self._hot and per_second else None
-
     def next(self, now):
-        """Everyone gets a turn; names that move a lot get extra turns in between."""
+        """Everyone gets a turn; names that move a lot or have priority get extra turns in between."""
         for e in self._retry:
             if not e.busy and now - e.last >= HOT_GAP and self.due(e.key):
                 e.last = now
                 return e
-        self._credit = min(self._credit + HOT_SHARE, 2.0)
-        for _ in range(len(self._hot) if self._credit >= 1 else 0):
-            e = self._hot[0]
-            self._hot.rotate(-1)
-            if not e.busy and now - e.last >= HOT_GAP:
-                self._credit -= 1
-                e.last = now
-                return e
+        e = self.hot.next(now) or self.first.next(now)
+        if e:
+            e.last = now
+            return e
         for _ in range(len(self._all)):
             e = self._all[self._i]
             self._i += 1
@@ -144,7 +157,9 @@ class NameBook:
             if self._i >= len(self._all):
                 self._i = 0
                 self.passes += 1
-            if e.busy or (e.key in self.dead and now - e.last < DEAD_GAP):
+                self._pass_took, self._pass_began = now - (self._pass_began or now), now
+            ago = now - e.last
+            if e.busy or (e.key in self.dead and ago < DEAD_GAP) or (e.key in self._extra and ago < self._pass_took / 2):
                 continue
             e.last = now
             return e
