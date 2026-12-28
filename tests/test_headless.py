@@ -160,7 +160,8 @@ class Headless(unittest.IsolatedAsyncioTestCase):
         await self.until(lambda: len(self.meta.hooks) == 2, 16)
         claim, fields = ({f["name"]: f["value"] for f in hook["embeds"][0]["fields"]} for hook in self.meta.hooks)
         self.assertIn("`name3`", fields["Claimed"])
-        self.assertEqual(claim["Account"], "`sniper 1 (me@example.com)`")
+        self.assertEqual((claim["Account"], claim["Email"]), ("`sniper 1`", "`me@example.com`"))
+        self.assertFalse(self.said("me@example.com"))       # everybody can read the logs of a public repository
         self.assertIn("sniper 1 (me@example.com): `name3` ready", fields["Accounts"])
         self.assertEqual({hook["username"] for hook in self.meta.hooks}, {"Horizon VPS"})
         self.assertTrue(self.said("no automatic updates here"))     # this folder is not a git clone
