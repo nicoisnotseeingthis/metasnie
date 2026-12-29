@@ -515,7 +515,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
         meta.API = self.meta.url + "/api/graphql/"
         self.events, self.engine = [], None
         self.store = storage.Accounts(os.path.join(self.dir.name, "creds.json"))
-        self.list = os.path.join(self.dir.name, "list.txt")
+        self.list, self.locked = (os.path.join(self.dir.name, name) for name in ("list.txt", "locked.txt"))
 
     def says(self, text):
         return [i["text"] for k, i in self.events if k == "log" and text in i["text"]]
@@ -538,7 +538,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
         for pid, name in accounts:
             self.meta.account(pid, name)
             self.store.add(pid, "good", name)
-        self.cfg = config.tidy({**config.DEFAULTS, "selected_list": self.list, "priority_list": "", "snipe_mode": True,
+        self.cfg = config.tidy({**config.DEFAULTS, "selected_list": self.list, "priority_list": "", "locked_list": self.locked, "snipe_mode": True,
                                 "webhook_enabled": True, "webhook_url": self.meta.url + "/hook", **cfg})
         self.store.save(self.store.load())
         with open(self.store.path) as f:
@@ -924,6 +924,25 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.drop("name3", "name4")
         await self.until(lambda: self.engine.claimed == 2)
         self.assertEqual(set(self.on().values()), {"name3", "name4"})
+
+    async def test_a_locked_account_and_a_locked_name_are_never_given_up(self):
+        with open(self.locked, "w") as f:
+            f.write("sniper 1\nPrecious\n")
+        await self.launch(accounts=(("1", "junk"), ("2", "precious"), ("3", "name3"), ("4", "name4")))
+        await self.engine.close()
+        self.store.update("1", label="Sniper 1")
+        await self.begin()
+        self.assertTrue(self.says("Sniper 1 (junk): locked, so it won't be used to claim"))
+        self.drop("name10", "name11", "name12")
+        await self.until(lambda: self.engine.claimed == 2 and self.engine.found)
+        self.assertEqual((self.on()["1"], self.on()["2"]), ("junk", "precious"))
+        self.assertIn("CLAIMED", await self.engine.claim_now("free1"))
+        self.assertIn("CLAIMED", await self.engine.claim_now("free2"))
+        self.assertEqual({pid for _, pid, _ in self.meta.claims}, {"3", "4"})
+        with open(self.locked, "w") as f:
+            f.write("precious\n")
+        self.engine.book.reload()
+        self.assertEqual([a.nick for a in self.engine.claimer.ready()], ["Sniper 1", "account 3", "account 4"])
 
     async def test_names_can_be_protected(self):
         await self.launch(accounts=(("1", "name1"),), protect_names=True)

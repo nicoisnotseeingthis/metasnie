@@ -11,7 +11,7 @@ from . import config, meta
 from .claims import NO_ACCOUNT, Claimer, wait_until
 from .discord import Discord
 from .lines import BREATHER, Lines
-from .names import Entry, NameBook
+from .names import Entry, NameBook, locked_in
 from .speed import BLOCKED, LIMITED, OPEN, Speed
 from .storage import DamagedFile
 
@@ -97,7 +97,7 @@ class Engine:
         self._slot = asyncio.Event()
         self._tls = tls_context()
         self.load_names()
-        self.claimer = Claimer(self.cfg, self.emit, self._wanted, self._store, self._tls)
+        self.claimer = Claimer(self.cfg, self.emit, self._wanted, self._store, self._tls, self._locked)
         self.claimer.trace = self.trace
         self.discord = Discord(self.cfg, self.log, self.claimer.profile_image)
         await self.discord.start()
@@ -106,9 +106,13 @@ class Engine:
     def _wanted(self):
         return self.book.entries if self.book else ()
 
+    def _locked(self):
+        return self.book.locked if self.book else locked_in(config.list_path(self.cfg, "locked_list"))
+
     def load_names(self):
         path = config.list_path(self.cfg)
-        self.book = NameBook(path, config.list_path(self.cfg, "priority_list"), self._memory_file)
+        self.book = NameBook(path, config.list_path(self.cfg, "priority_list"), self._memory_file,
+                             locked_file=config.list_path(self.cfg, "locked_list"))
         return len(self.book)
 
     async def start(self):

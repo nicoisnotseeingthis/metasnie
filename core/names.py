@@ -33,6 +33,15 @@ class Entry:
         self.path = meta.profile_path(name).encode()
 
 
+def locked_in(path):
+    """Accounts, or the names on them, that must stay as they are."""
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as f:
+            return {line.strip().lower() for line in f} - {""}
+    except OSError:
+        return set()
+
+
 class ExtraTurns:
     """Names that are checked more often than the rest, as long as that takes at most this share of all checks."""
 
@@ -58,8 +67,8 @@ class ExtraTurns:
 class NameBook:
     """Which names to watch, which one to check next, and what past runs taught us about them."""
 
-    def __init__(self, list_file, priority_file="", memory_file=None, clock=time.time):
-        self.list_file, self.priority_file = list_file, priority_file
+    def __init__(self, list_file, priority_file="", memory_file=None, clock=time.time, locked_file=""):
+        self.list_file, self.priority_file, self.locked_file = list_file, priority_file, locked_file
         self.memory_file = memory_file or path_of("state", "memory.json")
         self.wall = clock
         self.entries = {}
@@ -96,7 +105,7 @@ class NameBook:
 
     def _file_stamp(self):
         out = []
-        for path in (self.list_file, self.priority_file):
+        for path in (self.list_file, self.priority_file, self.locked_file):
             try:
                 s = os.stat(path)
                 out.append((s.st_mtime_ns, s.st_size))
@@ -111,6 +120,7 @@ class NameBook:
             return False
         self._stamp = stamp
         self.priority = {n.lower() for n in read_names(self.priority_file)} if self.priority_file else set()
+        self.locked = locked_in(self.locked_file)
         names = read_names(self.list_file)
         known = {n.lower() for n in names}
         names += [n for n in (read_names(self.priority_file) if self.priority_file else []) if n.lower() not in known]
