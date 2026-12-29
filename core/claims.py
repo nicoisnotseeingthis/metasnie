@@ -72,8 +72,8 @@ class Account:
 
 
 class Claimer:
-    def __init__(self, cfg, emit, wanted=lambda: (), store=None, ssl=None):
-        self.cfg, self.emit, self.wanted = cfg, emit, wanted
+    def __init__(self, cfg, emit, wanted=lambda: (), store=None, ssl=None, locked=set):
+        self.cfg, self.emit, self.wanted, self.locked = cfg, emit, wanted, locked
         self.store = store or Accounts()
         self.ssl = ssl
         self.accounts = []
@@ -287,6 +287,8 @@ class Claimer:
     def _excluded(self, acc):
         if not acc.enabled:
             return "switched off"
+        if self.locked() & {acc.nick.lower(), (acc.name or "").lower()}:
+            return "locked"
         if self.cfg.get("protect_names") and self.holds(acc):
             return f"holds {self.holds(acc)}"
 

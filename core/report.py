@@ -28,6 +28,8 @@ def status_line(snap):
              f"whole list every {duration(snap['pass_seconds'])}"]
     if snap["hot"]:
         parts.append(f"{snap['hot']} active names every {duration(snap['hot_seconds'])}")
+    if snap["first"]:
+        parts.append(f"{snap['first']} priority names every {duration(snap['first_seconds'])}")
     parts += ["paused" if snap["paused"] else snap["mode"],
               f"{100 * snap['lost'] / max(1, snap['checks']):.1f}% lost",
               f"found {snap['found']}", f"claimed {snap['claimed']}"]
@@ -92,6 +94,8 @@ class Stats:
         speed = f"whole list every **{duration(snap['pass_seconds'])}**"
         if snap["hot"]:
             speed += f"\n{snap['hot']} active names every **{duration(snap['hot_seconds'])}**"
+        if snap["first"]:
+            speed += f"\n{snap['first']} priority names every **{duration(snap['first_seconds'])}**"
         link = f"limited {100 * d['limited'] / ran:.0f}% of the time"
         if d["blocked"] >= 1:
             link += f" \u00b7 blocked {100 * d['blocked'] / ran:.0f}%"

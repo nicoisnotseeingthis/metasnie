@@ -11,7 +11,7 @@ from . import config, meta
 from .claims import NO_ACCOUNT, Claimer, wait_until
 from .discord import Discord
 from .lines import BREATHER, Lines
-from .names import Entry, NameBook
+from .names import Entry, NameBook, locked_in
 from .speed import BLOCKED, LIMITED, OPEN, Speed
 from .storage import DamagedFile
 
@@ -97,7 +97,7 @@ class Engine:
         self._slot = asyncio.Event()
         self._tls = tls_context()
         self.load_names()
-        self.claimer = Claimer(self.cfg, self.emit, self._wanted, self._store, self._tls)
+        self.claimer = Claimer(self.cfg, self.emit, self._wanted, self._store, self._tls, self._locked)
         self.claimer.trace = self.trace
         self.discord = Discord(self.cfg, self.log, self.claimer.profile_image)
         await self.discord.start()
@@ -106,9 +106,13 @@ class Engine:
     def _wanted(self):
         return self.book.entries if self.book else ()
 
+    def _locked(self):
+        return self.book.locked if self.book else locked_in(config.list_path(self.cfg, "locked_list"))
+
     def load_names(self):
         path = config.list_path(self.cfg)
-        self.book = NameBook(path, config.list_path(self.cfg, "priority_list"), self._memory_file)
+        self.book = NameBook(path, config.list_path(self.cfg, "priority_list"), self._memory_file,
+                             locked_file=config.list_path(self.cfg, "locked_list"))
         return len(self.book)
 
     async def start(self):
@@ -129,8 +133,9 @@ class Engine:
         self._in_flight = self._dialing = 0
         self._picks.clear()
         self._run = self._spawn(self._main(), set())
-        hot = self.book.hot_count
-        self.log(f"watching {len(self.book)} names" + (f", {hot} of them extra closely" if hot else ""))
+        hot, first = len(self.book.hot), len(self.book.first)
+        self.log(f"watching {len(self.book)} names" + (f", {hot} of them extra closely" if hot else "")
+                 + (f", {first} with priority" if first else ""))
         self._emit("state")
         return True
 
@@ -612,7 +617,8 @@ class Engine:
     def _facts(self, entry):
         """How fast the checks are, for the message about a claim."""
         snap = self.snapshot()
-        every = snap["hot_seconds"] if self.book.is_hot(entry) else snap["pass_seconds"]
+        every = snap["hot_seconds" if entry in self.book.hot.names else "first_seconds" if entry in self.book.first.names
+                     else "pass_seconds"]
         speed = f"**{snap['per_second']:.0f} names/s**"
         if snap["p50"]:
             speed += f"\nanswers in {snap['p50']:.0f}ms"
@@ -680,7 +686,7 @@ class Engine:
         await self.open()
         try:
             names = [e.name for e in self.book.entries.values()]
-            yield bool(names), f"{len(names)} names in {self.cfg['selected_list']}, {self.book.hot_count} active ones"
+            yield bool(names), f"{len(names)} names in {self.cfg['selected_list']}, {len(self.book.hot)} active ones"
             for acc in self.claimer.accounts:
                 why = self.claimer.blocker(acc)
                 if acc.login_ok:
@@ -786,8 +792,9 @@ class Engine:
             "lines": len(self.lines) if self.lines else 0, "opened": self.lines.opened if self.lines else 0,
             "per_second": per_second,
             "pass_seconds": self._pass_seconds() if self.running else None,
-            "hot_seconds": book.hot_seconds(per_second) if book else None,
-            "names": len(book) if book else 0, "hot": book.hot_count if book else 0,
+            "hot_seconds": book.hot.seconds(per_second) if book else None,
+            "first_seconds": book.first.seconds(per_second) if book else None, "first": len(book.first) if book else 0,
+            "names": len(book) if book else 0, "hot": len(book.hot) if book else 0,
             "dead": len(book.dead) if book else 0, "passes": book.passes if book else 0,
             "checks": self.checks, "lost": self.lost, "blocks": self.blocks,
             "answers": dict(self.answers), "too_many": self.answers[meta.RATE],

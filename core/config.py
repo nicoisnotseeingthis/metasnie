@@ -19,6 +19,7 @@ DEFAULTS = {
     "snipe_interval": 0.05,
     "selected_list": "lists/text_content.txt",
     "priority_list": "lists/priority.txt",
+    "locked_list": "lists/locked.txt",
     "proxies": "",
     "copy_clipboard": True,
     "sound_alert": True,
@@ -41,7 +42,7 @@ def _number(cfg, key, low, high, cast):
 
 
 def tidy(cfg):
-    for key in ("selected_list", "priority_list"):
+    for key in ("selected_list", "priority_list", "locked_list"):
         cfg[key] = str(cfg.get(key) or "").replace("\\", "/")
     _number(cfg, "concurrency", 1, 512, int)
     _number(cfg, "max_per_second", 1, 5000, int)

@@ -555,7 +555,7 @@ class App(ctk.CTk):
         twins = len(rows) - len({r.lower() for r in rows})
         self.list_info.configure(text=f"{len(rows) - twins:,} names" + (f", {twins} duplicates" if twins else ""))
         book = self.backend.engine.book if hasattr(self, "backend") else None
-        moved = sorted(book.entries[k].name for k in book.hot_keys() if k not in book.priority) if book else []
+        moved = sorted(book.entries[k].name for k in book.hot_keys()) if book else []
         self.learned.configure(text=f"Added by themselves because they changed hands in the last {HOT_DAYS} days: "
                                     + ", ".join(moved[:40]) if moved else "")
 
@@ -752,7 +752,10 @@ class App(ctk.CTk):
         running = s["running"]
         values = {"speed": f"{s['per_second']:.0f}" if running else "\u2014", "pass": duration(s["pass_seconds"]),
                   "hot": duration(s["hot_seconds"]), "claimed": str(s["claimed"])}
-        captions = {"hot": f"for the {s['hot']} active names" if s["hot"] else "no active names yet",
+        if s["first"] and not s["hot"]:
+            values["hot"] = duration(s["first_seconds"])
+        captions = {"hot": f"for the {s['hot']} active names" if s["hot"] else
+                           f"for the {s['first']} priority names" if s["first"] else "no active names yet",
                     "pass": f"for all {s['names']:,} names", "claimed": f"claimed, {s['found']} more found"}
         for key, (value, caption) in self.numbers.items():
             self.put(value, values[key])
