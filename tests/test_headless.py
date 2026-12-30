@@ -81,7 +81,9 @@ class Report(unittest.TestCase):
         self.assertIn("whole list every \u2014", report.status_line(empty))
 
 
-class Headless(unittest.IsolatedAsyncioTestCase):
+class Tool(unittest.IsolatedAsyncioTestCase):
+    """A copy of the tool in its own folder, which talks to a pretended Meta."""
+
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -150,6 +152,25 @@ class Headless(unittest.IsolatedAsyncioTestCase):
     def said(self, text):
         return any(text in line for line in self.lines)
 
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=cwd or self.dir,
+                              check=True, capture_output=True, text=True).stdout
+
+    def publish(self):
+        """Turns the folder into a clone, and returns the repository and a second clone for somebody else's changes."""
+        origin, other = (os.path.join(self.temp.name, n) for n in ("origin.git", "other"))
+        self.git("init", "-q", "--bare", "-b", "main", origin, cwd=self.temp.name)
+        self.write(".gitignore", "creds/\nstate/\n__pycache__/\n.venv/\n")
+        self.git("init", "-q", "-b", "main")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "start")
+        self.git("remote", "add", "origin", origin)
+        self.git("push", "-q", "-u", "origin", "main")
+        self.git("clone", "-q", origin, other, cwd=self.temp.name)
+        return origin, other
+
+
+class Headless(Tool):
     async def test_claims_reports_and_stops_cleanly(self):
         creds = json.dumps([{**json.loads(CREDS)[0], "label": "sniper 1", "email": "me@example.com"}])
         await self.begin(script=("-c", "import headless; headless.REPORT_AFTER = 5; headless.main()"), CREDS_JSON=creds,
@@ -307,23 +328,6 @@ class Headless(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(self.process.wait(), 15), 1)
         await self.reader
         self.assertTrue(self.said("no names to watch"))
-
-    def git(self, *args, cwd=None):
-        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=cwd or self.dir,
-                              check=True, capture_output=True, text=True).stdout
-
-    def publish(self):
-        """Turns the folder into a clone, and returns the repository and a second clone for somebody else's changes."""
-        origin, other = (os.path.join(self.temp.name, n) for n in ("origin.git", "other"))
-        self.git("init", "-q", "--bare", "-b", "main", origin, cwd=self.temp.name)
-        self.write(".gitignore", "creds/\nstate/\n__pycache__/\n.venv/\n")
-        self.git("init", "-q", "-b", "main")
-        self.git("add", ".")
-        self.git("commit", "-q", "-m", "start")
-        self.git("remote", "add", "origin", origin)
-        self.git("push", "-q", "-u", "origin", "main")
-        self.git("clone", "-q", origin, other, cwd=self.temp.name)
-        return origin, other
 
     async def test_run_sh_picks_up_what_changes_on_github_by_itself(self):
         for name in ("run.sh", "requirements.txt"):

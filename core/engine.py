@@ -635,7 +635,8 @@ class Engine:
         total = f"\n{result.took * 1000:.0f}ms in total after noticing" if result.took is not None else ""
         facts = [("Claiming", f"**{claim}** for the claim itself{total}"), *(self._facts(entry) if entry else ())]
         self.discord.claimed(name, acc.nick, acc.email, result.verified, result.gave_up, facts)
-        self._emit("claimed", name=name, account=acc.label)
+        self._emit("claimed", name=name, account=acc.label, nick=acc.nick, claim=result.claim, took=result.took,
+                   gave_up=result.gave_up)
         text = f"CLAIMED {name} on {acc.label}"
         if result.gave_up:
             text += f", which gave up {result.gave_up} for it"
@@ -666,13 +667,13 @@ class Engine:
             return f"{name} is AVAILABLE", True
         return await self.claim_now(name), True
 
-    async def claim_now(self, name, seconds=0.0, interval=0.1):
+    async def claim_now(self, name, seconds=0.0, interval=0.1, only=None):
         rounds = int(seconds / interval) if seconds else None
         key = name.lower()
         busy = key in self._handling
         self._handling.add(key)     # or the watcher would take the name for another account in between
         try:
-            result = await self.claimer.claim(name, None, rounds, interval if seconds else None, by_hand=True)
+            result = await self.claimer.claim(name, None, rounds, interval if seconds else None, by_hand=only or True)
         finally:
             if not busy:
                 self._handling.discard(key)
@@ -741,10 +742,9 @@ class Engine:
                    meta.RATE: "Meta is limiting this machine: too many requests.",
                    }.get(await self._probe(nobody()), "Meta gives this machine no clear answer right now.")
             for name in names:
-                entry = self.book.entries.get(name.lower())
-                spelling = entry.name if entry else name
-                yield f"\n{spelling}: {await self._verdict(spelling)}"
-                yield "   " + self._what_we_do(name.lower(), entry)
+                spelling, verdict, doing = await self.explain(name)
+                yield f"\n{spelling}: {verdict}"
+                yield f"   {doing}"
         finally:
             await self._disconnect()
             await self.close()
@@ -780,6 +780,16 @@ class Engine:
                     f"about it every {short(ASK_EVERY * len(waiting))} and claims it when it's released.")
         return f"It's on your list. The tool couldn't get it {dead['tries']} times since {since} and tries again after {again}."
 
+    async def explain(self, name):
+        entry = self.book.entries.get(name.lower())
+        spelling = entry.name if entry else name
+        return spelling, await self._verdict(spelling), self._what_we_do(name.lower(), entry)
+
+    def set_speed(self, per_second):
+        self.cfg["max_per_second"] = per_second
+        if self.speed:
+            self.speed.top = self.speed.cap = per_second
+
     # ---- numbers for the screen and the reports
 
     def snapshot(self):
@@ -807,8 +817,8 @@ class Engine:
             "false_wins": self.claimer.false_wins if self.claimer else 0,
             "react_ms": shots[len(shots) // 2] if shots else None,
             "accounts": [{"id": a.id, "number": a.number, "nick": a.nick, "contact": a.contact, "name": a.name,
-                          "status": self.claimer.status(a),
-                          "enabled": a.enabled}
+                          "status": self.claimer.status(a), "enabled": a.enabled, "email": a.email, "since": a.since,
+                          "login_ok": a.login_ok}
                          for a in self.claimer.accounts] if self.claimer else [],
         }
 
