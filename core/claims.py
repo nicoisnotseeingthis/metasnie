@@ -293,9 +293,10 @@ class Claimer:
             return f"holds {self.holds(acc)}"
 
     def blocker(self, acc):
-        why = self._excluded(acc)
-        if why:
-            return why
+        return self._excluded(acc) or self._unable(acc)
+
+    @staticmethod
+    def _unable(acc):
         if acc.login_ok is False:
             return "login expired"
         if not acc.tokens:
@@ -378,9 +379,11 @@ class Claimer:
             self.trace.add(name, what, detail, time.perf_counter() - start)
 
     def _candidates(self, key, by_hand):
+        if isinstance(by_hand, Account):    # the one somebody picked, so a lock or its own name in other letters are fine
+            return [by_hand] if by_hand in self.accounts and not self._unable(by_hand) else []
         ready = [a for a in self.ready() if (a.name or "").lower() != key]
-        if by_hand:     # True, or the one account that has to do it
-            return [a for a in ready if by_hand is True or a is by_hand]
+        if by_hand:
+            return ready
         ours = key in self.left or self.holder(key)
         return [a for a in ready if not self.just_won(a) and (not ours or self._is_spare(a))]
 
@@ -403,7 +406,9 @@ class Claimer:
             self._idle.clear()
             await wait_until(self._idle, left)
 
-    def _why_nobody(self, key):
+    def _why_nobody(self, key, by_hand=False):
+        if isinstance(by_hand, Account):
+            return self._unable(by_hand) or f"busy with {by_hand.target}"
         def why(a):
             if (a.name or "").lower() == key:
                 return "already has it"
@@ -414,7 +419,7 @@ class Claimer:
         key = name.lower()
         first = await self._wait_for_one(key, by_hand, patience)
         if not first:
-            return Result(NO_ACCOUNT, self._why_nobody(key))
+            return Result(NO_ACCOUNT, self._why_nobody(key, by_hand))
         used = [first]
         interval = interval or self.cfg["snipe_interval"]
         seconds = interval * (self.cfg["snipe_rounds"] if rounds is None else rounds)

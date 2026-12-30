@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import contextlib
+import io
 import logging
 import os
 import re
@@ -21,7 +22,7 @@ PLACE = path_of("state", "panel.json")
 UPDATE_EVERY = 30       # Discord is strict about changing older messages often
 GITHUB_EVERY = 300
 RIGHTS = discord.Permissions(view_channel=True, send_messages=True, embed_links=True, read_message_history=True)
-GREEN, ORANGE, RED, GREY = 0x3BA55D, 0xFAA61A, 0xED4245, 0x747F8D
+COLOR, RED = 0x2F6FED, 0xED4245
 SPEEDS = (500, 400, 300, 200, 100)
 NAME = re.compile(r"[A-Za-z0-9._-]{1,40}")
 GRAY, BLUE = discord.ButtonStyle.secondary, discord.ButtonStyle.primary
@@ -74,6 +75,18 @@ def names_in(text):
 def some(names, most=15):
     more = f" and {len(names) - most} more" if len(names) > most else ""
     return ", ".join(f"`{n}`" for n in names[:most]) + more
+
+
+def columns(names):
+    """As many next to each other as fit on a phone."""
+    width = max(map(len, names), default=0) + 2
+    each = max(1, min(3, 36 // width))
+    rows = [names[n:n + each] for n in range(0, len(names), each)]
+    return "```\n" + "\n".join("".join(n.ljust(width) for n in row).rstrip() for row in rows) + "\n```"
+
+
+def card(title, text="", color=COLOR):
+    return discord.Embed(title=title, description=text or None, color=color)
 
 
 class Problem(Exception):
@@ -141,9 +154,9 @@ class Bot(discord.Client):
 
 
 class Panel:
-    def __init__(self, token, engine, shared, log, claims=(), lines=()):
+    def __init__(self, token, engine, shared, log, claims=(), lines=(), missed=(), restart=None):
         self.token, self.engine, self.shared, self.log = token, engine, shared, log
-        self.claims, self.lines = claims, lines
+        self.claims, self.lines, self.missed, self.restart = claims, lines, missed, restart
         self.bot, self.owners = None, set()
         self._github, self._shown, self._told = "", None, None
         self._changed = asyncio.Event()
@@ -312,57 +325,90 @@ class Panel:
 
     def main_embed(self):
         s = self.engine.snapshot()
-        color, state = (GREY, "\u23f8\ufe0f Paused") if s["paused"] else \
-            (RED, "\U0001f534 Meta is blocking the checks, waiting for a bit") if s["mode"] == BLOCKED else \
-            (ORANGE, "\U0001f7e0 Running a bit slower right now") if s["mode"] == LIMITED else \
-            (GREEN, "\U0001f7e2 Running at full speed") if s["running"] else (RED, "\U0001f534 Stopped")
-        embed = discord.Embed(title="Sniper panel", description=f"**{state}**", color=color)
-        speed = f"**{s['per_second']:.0f}** checks/s"
-        if s["p50"]:
-            speed += f"\nanswers in {s['p50']:.0f}ms"
-        embed.add_field(name="Speed", value=f"{speed}\n{s['too_many']:,} rate limits")
-        turns = [f"**{s['names']:,}** names"]
-        turns += [f"{s[n]:,} {what} every {duration(s[f'{n}_seconds'])}" for n, what in (("hot", "active"), ("first", "priority")) if s[n]]
-        embed.add_field(name="Names", value="\n".join([*turns, f"all others every {duration(s['pass_seconds'])}"]))
-        fast = [c["claim"] for c in self.claims if c.get("claim")]
-        claims = f"**{len(self.claims)}** on the VPS"
-        if fast:
-            claims += f"\nfastest {ms(min(fast))}\nusually {ms(sorted(fast)[len(fast) // 2])}"
-        embed.add_field(name="Claims", value=claims)
-        embed.add_field(name="Snipers", value="\n".join(self.sniper_line(a) for a in s["accounts"])[:1000] or "none yet", inline=False)
+        bad = s["mode"] == BLOCKED or not s["running"]
+        state = "\u23f8\ufe0f Paused" if s["paused"] else "\U0001f534 Stopped" if not s["running"] else \
+            "\U0001f534 Meta is blocking the checks, waiting for a bit" if s["mode"] == BLOCKED else \
+            "\U0001f7e0 Running a bit slower right now" if s["mode"] == LIMITED else "\U0001f7e2 Running at full speed"
+        embed = card("\U0001f3af Sniper panel", f"### {state}", RED if bad and not s["paused"] else COLOR)
+        embed.add_field(name="\u26a1 Speed", value="\n".join([
+            f"**{s['per_second']:.0f}** checks a second", f"**{s['p50']:.0f}ms** per answer" if s["p50"] else "no answers yet",
+            f"**{s['too_many']:,}** rate limits"]))
+        turns = [f"**{s['names']:,}** names, every **{duration(s['pass_seconds'])}**"]
+        turns += [f"**{s[n]:,}** {what}, every **{duration(s[f'{n}_seconds'])}**"
+                  for n, what in (("first", "priority"), ("hot", "active")) if s[n]]
+        embed.add_field(name="\U0001f4dd Names", value="\n".join(turns))
+        fast = sorted(c["claim"] for c in self.claims if c.get("claim"))
+        embed.add_field(name="\U0001f3c6 Claims", value="\n".join([f"**{len(self.claims)}** on the VPS"] + (
+            [f"fastest **{ms(fast[0])}**", f"usually **{ms(fast[len(fast) // 2])}**"] if fast else [])))
+        embed.add_field(name="\U0001f464 Snipers", inline=False,
+                        value="\n".join(self.sniper_line(a) for a in s["accounts"])[:1000] or "none yet")
         if self.claims:
-            embed.add_field(name="Last claims", value="\n".join(self.claim_line(c) for c in list(self.claims)[-5:][::-1])[:1024], inline=False)
-        github = f"\U0001f310 GitHub's copy: {self._github or 'no news'}"
+            embed.add_field(name="\U0001f551 Last claims", inline=False,
+                            value="\n".join(self.claim_line(c) for c in list(self.claims)[-5:][::-1])[:1024])
+        github = f"Copy on GitHub: {self._github or 'no news'}"
         if not self.shared.linked:
             github += "\n\u26a0\ufe0f Not linked yet, so changes you make here only count on the VPS"
         elif self.shared.waiting:
             github += "\n\u23f3 Your last change is on its way to GitHub"
-        embed.add_field(name="\u200b", value=github, inline=False)
-        embed.set_footer(text="Updates by itself. Only you can use the buttons.")
+        embed.add_field(name="\U0001f310 GitHub", value=github, inline=False)
+        embed.set_footer(text="Updates by itself \u00b7 only you can use the buttons")
         return embed
 
     def main_view(self):
         view = View(self, timeout=None)
         paused = self.engine.paused
-        view.button("Go on" if paused else "Pause", self.flip_pause, GOOD if paused else GRAY,
-                    "\u25b6\ufe0f" if paused else "\u23f8\ufe0f", 0, "sniper:pause")
-        view.button("Snipers", self.open_snipers, BLUE, "\U0001f3af", 0, "sniper:snipers")
-        view.button("Names", self.open_names, BLUE, "\U0001f4dd", 0, "sniper:names")
+        view.button("Change a name", self.ask_change, BLUE, "\u270f\ufe0f", 0, "sniper:change")
+        view.button("Catch a drop", self.ask_catch, BLUE, "\u26a1", 0, "sniper:catch")
+        view.button("Snipers", self.open_snipers, GRAY, "\U0001f464", 0, "sniper:snipers")
+        view.button("Names", self.open_names, GRAY, "\U0001f4dd", 0, "sniper:names")
         view.button("Claims", self.open_claims, GRAY, "\U0001f3c6", 0, "sniper:claims")
         view.button("Settings", self.open_settings, GRAY, "\u2699\ufe0f", 1, "sniper:settings")
         view.button("Log", self.open_log, GRAY, "\U0001f4dc", 1, "sniper:log")
-        view.button("GitHub", self.open_github, GRAY, "\U0001f517", 1, "sniper:github")
+        view.button("GitHub", self.open_github, GRAY, "\U0001f310", 1, "sniper:github")
+        view.button("Go on" if paused else "Pause", self.flip_pause, GOOD if paused else BAD,
+                    "\u25b6\ufe0f" if paused else "\u23f8\ufe0f", 1, "sniper:pause")
         return view
+
+    async def flip_page(self, i, make, page=None):
+        """A long list, one page after the other. `make` returns the title, the rows, how many fit and how to write them."""
+        title, rows, size, write = make()
+        last = max(0, (len(rows) - 1) // size)
+        page, fresh = min(max(page or 0, 0), last), page is None
+        embed = card(title, write(rows[page * size:(page + 1) * size]) if rows else "Nothing here yet.")
+        embed.set_footer(text=f"Page {page + 1} of {last + 1} \u00b7 {len(rows):,} in total")
+        view = View(self)
+
+        def to(number):
+            async def turn(i):
+                await self.flip_page(i, make, number)
+            return turn
+
+        async def ask(i):
+            async def go(i, number):
+                if not number.isdigit():
+                    raise Problem("That's not a page number.")
+                await self.flip_page(i, make, int(number) - 1)
+            await i.response.send_modal(Ask(self, "Go to a page", [("Page", f"1 to {last + 1}", {"max_length": 5})], go))
+        if last:
+            view.button(None, to(0), GRAY, "\u23ee\ufe0f", disabled=not page)
+            view.button(None, to(page - 1), BLUE, "\u25c0\ufe0f", disabled=not page)
+            view.button(f"{page + 1} / {last + 1}", ask)
+            view.button(None, to(page + 1), BLUE, "\u25b6\ufe0f", disabled=page == last)
+            view.button(None, to(last), GRAY, "\u23ed\ufe0f", disabled=page == last)
+        if fresh:
+            await self.say(i, embed=embed, view=view)
+        else:
+            await i.response.edit_message(embed=embed, view=view)
 
     @staticmethod
     def sniper_line(a):
         icon = "\U0001f512" if a["status"].startswith("locked") else "\U0001f7e2" if a["status"].startswith("ready") else "\U0001f534"
-        extra = "" if a["status"] in ("ready", "locked") else f" \u00b7 {a['status']}"
-        return f"{icon} **{a['nick']}** \u00b7 `{a['name'] or '?'}`{extra}"
+        extra = "" if a["status"] in ("ready", "locked") else f" \u00b7 *{a['status']}*"
+        return f"{icon} {a['nick']} \u00b7 **{a['name'] or '?'}**{extra}"
 
     @staticmethod
     def claim_line(c):
-        return f"`{c['name']}` \u00b7 {c['nick']} \u00b7 **{ms(c.get('claim'))}** \u00b7 {ago(c['at'])}"
+        return f"**{c['name']}** \u00b7 {c['nick']} \u00b7 `{ms(c.get('claim'))}` \u00b7 {ago(c['at'])}"
 
     def pause(self, on):
         self.engine.pause(on)
@@ -389,13 +435,20 @@ class Panel:
         await self.say(i, embed=self.snipers_embed(), view=self.snipers_view())
 
     def snipers_embed(self):
-        rows = [f"{self.sniper_line(a)}\n\u2003{a['email'] or 'no email saved'}" for a in self.engine.snapshot()["accounts"]]
-        return discord.Embed(title="Snipers", description="\n".join(rows)[:4000] or "none yet", color=GREEN)
+        embed = card("\U0001f464 Snipers", "Pick one below to change it.")
+        for a in self.engine.snapshot()["accounts"][:25]:
+            icon = "\U0001f512" if a["status"].startswith("locked") else "\U0001f7e2" if a["status"].startswith("ready") else "\U0001f534"
+            since = f"\nhas it since {ago(a['since'])}" if a["since"] else ""
+            embed.add_field(name=f"{icon} {a['nick']}"[:256], value=f"**{a['name'] or '?'}**\n{a['status']}\n{a['email'] or 'no email saved'}{since}"[:1024])
+        return embed
+
+    def sniper_options(self, picked=None):
+        return [discord.SelectOption(label=a.nick[:100], value=a.id, default=a.id == picked, emoji="\U0001f512" if self.locked(a) else None,
+                                     description=(a.name or "?")[:100]) for a in self.engine.claimer.accounts[:25]]
 
     def snipers_view(self, picked=None):
         view = View(self)
-        options = [discord.SelectOption(label=a.nick[:100], value=a.id, description=(a.name or "?")[:100], default=a.id == picked)
-                   for a in self.engine.claimer.accounts[:25]]
+        options = self.sniper_options(picked)
         if options:
             view.choice("Pick a sniper", options, self.show_sniper, 0)
         if picked:
@@ -408,24 +461,25 @@ class Panel:
                 return run
             view.button("Unlock" if locked else "Lock", on(self.flip_lock), GOOD if locked else BLUE,
                         "\U0001f513" if locked else "\U0001f512", 1)
-            view.button("Change name", on(self.ask_new_name), GRAY, "\u270f\ufe0f", 1, disabled=locked)
+            view.button("Change name", on(self.ask_new_name), BLUE, "\u270f\ufe0f", 1)
             view.button("New login", on(self.ask_new_login), GRAY, "\U0001f511", 1)
+            view.button("Email", on(self.ask_email), GRAY, "\U0001f4e7", 1)
             view.button("Remove", on(self.ask_remove), BAD, "\U0001f5d1\ufe0f", 1)
         view.button("Add a sniper", self.ask_sniper, GOOD, "\u2795", 2)
+        view.button("Check all logins", self.check_logins, GRAY, "\U0001f504", 2)
         return view
 
     def sniper_embed(self, acc):
-        login = {True: "works", False: "expired, it needs a new one"}.get(acc.login_ok, "being checked")
-        embed = discord.Embed(title=acc.nick, color=RED if acc.login_ok is False else GREEN,
-                              description=f"**{acc.name or '?'}**" + (f"  [profile]({meta.profile_url(acc.name)})" if acc.name else ""))
+        login = {True: "\u2705 works", False: "\u274c expired, it needs a new one"}.get(acc.login_ok, "being checked")
+        embed = card(f"\U0001f464 {acc.nick}", f"## {acc.name or '?'}" + (f"\n[Open the profile]({meta.profile_url(acc.name)})" if acc.name else ""),
+                     RED if acc.login_ok is False else COLOR)
         embed.add_field(name="Status", value=self.engine.claimer.status(acc))
         embed.add_field(name="Login", value=login)
         embed.add_field(name="Email", value=acc.email or "none saved")
         last = next((c for c in reversed(self.claims) if c["nick"] == acc.nick), None)
         if last:
             embed.add_field(name="Last claim on the VPS", value=self.claim_line(last), inline=False)
-        embed.add_field(name="What the lock does", inline=False,
-                        value="A locked sniper keeps its name. An unlocked one can give it up for a new name from your list.")
+        embed.set_footer(text="Locked: keeps its name. Unlocked: can give it up for a new name from your list.")
         return embed
 
     async def show_sniper(self, i, key):
@@ -438,26 +492,102 @@ class Panel:
         self.engine.book.reload()
         self._changed.set()
 
-    async def flip_lock(self, i, acc):
+    def set_lock(self, acc, on):
         file = self.file("locked_list")
-        if self.locked(acc):
-            self.shared.names(file, remove=[acc.nick, *([acc.name] if acc.name else [])])
-        else:
+        if on:
             self.shared.names(file, add=[acc.nick])
+        else:
+            self.shared.names(file, remove=[acc.nick, *([acc.name] if acc.name else [])])
         self.update_lists()
-        self.log(f"{acc.label}: {'locked' if self.locked(acc) else 'unlocked'} from the panel")
+        self.log(f"{acc.label}: {'locked' if on else 'unlocked'} from the panel")
+
+    async def flip_lock(self, i, acc):
+        self.set_lock(acc, not self.locked(acc))
         await self.show_sniper(i, acc.id)
         if not self.shared.linked:
             await self.say(i, "Done on the VPS. GitHub's copy doesn't know about this until you link it, see the **GitHub** button.")
 
+    async def ask_change(self, i):
+        await self.ask_who(i, "\u270f\ufe0f Change a name", "Which sniper gets a new name? This works for locked ones too.", self.ask_new_name)
+
+    async def ask_catch(self, i):
+        await self.ask_who(i, "\u26a1 Catch a drop", "For a name that is about to be free, for example when you drop it from another "
+                              "account. The sniper you pick keeps trying to get it until the time is up.", self.ask_drop_time)
+
+    async def ask_who(self, i, title, text, then):
+        options = self.sniper_options()
+        if not options:
+            raise Problem("There are no snipers yet. Add one with the **Snipers** button.")
+
+        async def chosen(i, key):
+            await then(i, self.account(key))
+        view = View(self)
+        view.choice("Pick a sniper", options, chosen)
+        await self.say(i, embed=card(title, text), view=view)
+
     async def ask_new_name(self, i, acc):
         async def go(i, name):
-            name, = names_in(name)[:1]
-            await i.response.defer(ephemeral=True, thinking=True)
-            await self.say(i, await self.engine.claim_now(name, only=self.account(acc.id)))
-            self._changed.set()
+            await self.rename(i, acc.id, name, self.engine.change_name)
         await i.response.send_modal(Ask(self, f"New name for {acc.nick}"[:45], [
-            ("Name", f"replaces {acc.name or 'the one it has'}"[:100], {"max_length": 40})], go))
+            ("New name", f"replaces {acc.name or 'the one it has'}"[:100], {"max_length": 40})], go))
+
+    async def ask_drop_time(self, i, acc):
+        async def go(i, name, seconds):
+            if not seconds.isdigit() or not 1 <= int(seconds) <= 60:
+                raise Problem("The time has to be a number from 1 to 60.")
+
+            async def keep_trying(acc, name):
+                text = await self.engine.claim_now(name, int(seconds), 0.2, only=acc)
+                return acc.name == name, text
+            await self.rename(i, acc.id, name, keep_trying)
+        await i.response.send_modal(Ask(self, f"Catch a drop with {acc.nick}"[:45], [
+            ("Name", f"replaces {acc.name or 'the one it has'}"[:100], {"max_length": 40}),
+            ("How many seconds to try", "1 to 60", {"max_length": 2, "default": "30"})], go))
+
+    async def rename(self, i, key, name, how):
+        names, acc = names_in(name), self.account(key)
+        if len(names) > 1:
+            raise Problem("Only one name at a time, please.")
+        old, was_locked = acc.name, self.locked(acc)
+        await i.response.defer(ephemeral=True, thinking=True)
+        worked, text = await how(acc, names[0])
+        self.refresh()
+        if not worked:
+            reason = re.search(r"\| ([^|]+)\)$", text)
+            text = f"Meta says: {reason[1]}" if reason else text
+            return await self.say(i, embed=card(f"\u274c {acc.nick} is still {acc.name or 'the same'}"[:256], text[:4000], RED))
+        self.log(f"{acc.nick}: changed from {old or '?'} to {acc.name} on the panel")
+        if was_locked and old and old.lower() != names[0].lower():      # the lock belongs to the sniper, not to the old name
+            self.shared.names(self.file("locked_list"), add=[acc.nick], remove=[old])
+            self.update_lists()
+        embed = card(f"\u2705 {acc.nick} is now {acc.name}"[:256], f"~~{old or '?'}~~ \u2192 **{acc.name}**\nthe change took **{ms(acc.won_in)}**")
+        view = View(self)
+        if not self.locked(acc):
+            embed.set_footer(text="This sniper isn't locked, so it can give the name up for a new one from your list.")
+
+            async def keep(i):
+                if not self.locked(self.account(key)):
+                    self.set_lock(self.account(key), True)
+                await i.response.edit_message(embed=card(f"\U0001f512 {acc.nick} keeps {acc.name}"[:256], self.where().strip()), view=None)
+            view.button("Lock it so it keeps this name", keep, BLUE, "\U0001f512")
+        await self.say(i, embed=embed, view=view)
+
+    async def ask_email(self, i, acc):
+        async def go(i, email):
+            self.engine.claimer.store.update(acc.id, email=email or None)
+            await self.engine.claimer.reload()
+            await self.say(i, f"Saved the email for {acc.nick} on the VPS.")
+        await i.response.send_modal(Ask(self, f"Email for {acc.nick}"[:45], [
+            ("Email", "shown in your claim messages", {"required": False, "max_length": 100})], go))
+
+    async def check_logins(self, i):
+        await i.response.defer(ephemeral=True, thinking=True)
+        claimer = self.engine.claimer
+        for acc in list(claimer.accounts):
+            await claimer.refresh(acc)
+        self.refresh()
+        rows = [("\u2705" if a.login_ok else "\u274c") + f" {a.nick} \u00b7 **{a.name or '?'}**" for a in claimer.accounts]
+        await self.say(i, embed=card("\U0001f504 Logins", "\n".join(rows)[:4000] or "none yet"))
 
     async def ask_new_login(self, i, acc):
         async def go(i, fs):
@@ -510,22 +640,46 @@ class Panel:
 
     # ---- names
 
-    async def open_names(self, i):
+    def name_lists(self):
         book = self.engine.book
-        embed = discord.Embed(title="Names", color=GREEN, description=f"**{len(book):,}** names, **{len(book.priority):,}** with priority")
-        moving = [book.entries[k].name for k in book.hot_keys()]
-        if moving:
-            embed.add_field(name="Active, checked 4 times a second", value=some(moving, 25)[:1024], inline=False)
-        if book.dead:
-            embed.add_field(name="Waiting for Meta to release them", inline=False,
-                            value=some([book.entries[k].name for k in book.dead if k in book.entries], 25)[:1024] or "none")
+
+        def spelled(keys):
+            return sorted((book.entries[k].name for k in keys if k in book.entries), key=str.lower)
+        return {"all": ("All names", spelled(book.entries)), "first": ("Priority", spelled(book.priority)),
+                "hot": ("Active, checked 4 times a second", spelled(book.hot_keys())),
+                "dead": ("Waiting for Meta to release them", spelled(book.dead))}
+
+    async def open_names(self, i):
+        lists = self.name_lists()
+        embed = card("\U0001f4dd Names", "\n".join(f"**{len(names):,}** \u00b7 {title}" for title, names in lists.values()))
         view = View(self)
-        view.button("Add", self.ask_add, GOOD, "\u2795", 0)
-        view.button("Add with priority", self.ask_add_first, GOOD, "\u2b50", 0)
-        view.button("Remove", self.ask_drop, BAD, "\U0001f5d1\ufe0f", 0)
-        view.button("Look one up", self.ask_look, BLUE, "\U0001f50e", 1)
-        view.button("Claim one now", self.ask_claim, BLUE, "\u26a1", 1)
+
+        async def chosen(i, key):
+            await self.flip_page(i, lambda: (f"\U0001f4dd {self.name_lists()[key][0]}", self.name_lists()[key][1], 60, columns))
+        view.choice("Show a whole list", [discord.SelectOption(label=title, value=key, description=f"{len(names):,} names")
+                                          for key, (title, names) in lists.items()], chosen, 0)
+        view.button("Add", self.ask_add, GOOD, "\u2795", 1)
+        view.button("Add with priority", self.ask_add_first, GOOD, "\u2b50", 1)
+        view.button("Take priority off", self.ask_demote, GRAY, None, 1)
+        view.button("Remove", self.ask_drop, BAD, "\U0001f5d1\ufe0f", 1)
+        view.button("Look up", self.ask_look, BLUE, "\U0001f50e", 2)
+        view.button("Claim one now", self.ask_claim, BLUE, "\u26a1", 2)
+        view.button("Get the list as a file", self.send_list, GRAY, "\U0001f4c4", 2)
         await self.say(i, embed=embed, view=view)
+
+    async def send_list(self, i):
+        text = "\n".join(e.name for e in self.engine.book.entries.values())
+        await self.say(i, "Your whole list:", file=discord.File(io.BytesIO(text.encode()), "names.txt"))
+
+    async def ask_demote(self, i):
+        async def go(i, names):
+            there = [n for n in names if n.lower() in self.engine.book.priority]
+            if not there:
+                raise Problem("None of these have priority.")
+            self.shared.names(self.file("priority_list"), remove=there)
+            self.update_lists()
+            await self.say(i, f"No priority any more, but still on your list: {some(there)}." + self.where())
+        await self.ask_names(i, "Take priority off", go)
 
     async def ask_names(self, i, title, then):
         async def go(i, text):
@@ -568,12 +722,16 @@ class Panel:
         return " GitHub gets it in a moment." if self.shared.linked else " That's only on the VPS until you link GitHub."
 
     async def ask_look(self, i):
-        async def go(i, name):
-            name, = names_in(name)[:1]
+        async def go(i, names):
+            if len(names) > 10:
+                raise Problem("10 names at a time, please.")
             await i.response.defer(ephemeral=True, thinking=True)
-            spelling, verdict, doing = await self.engine.explain(name)
-            await self.say(i, f"**{spelling}**: {verdict}\n{doing}")
-        await i.response.send_modal(Ask(self, "Look up a name", [("Name", "for example sleek", {"max_length": 40})], go))
+            embed = card("\U0001f50e Look up")
+            for name in names:
+                spelling, verdict, doing = await self.engine.explain(name)
+                embed.add_field(name=spelling, value=f"{verdict}\n{doing}"[:1024], inline=False)
+            await self.say(i, embed=embed)
+        await self.ask_names(i, "Look up names, 10 at most", go)
 
     async def ask_claim(self, i):
         async def go(i, name):
@@ -587,19 +745,20 @@ class Panel:
     # ---- the rest
 
     async def open_claims(self, i):
-        rows = [self.claim_line(c) + (f" \u00b7 gave up `{c['gave_up']}`" if c.get("gave_up") else "") for c in list(self.claims)[-20:][::-1]]
-        embed = discord.Embed(title="Claims on the VPS", color=GREEN, description="\n".join(rows)[:4000] or "none yet, since the panel is there")
+        def lines(rows):
+            return "\n".join(rows)
+        embed = card("\U0001f3c6 Claims", f"**{len(self.claims)}** claimed on the VPS\n**{len(self.missed)}** free but not claimed since the last start")
         embed.set_footer(text="What GitHub's copy claims comes in as a message from your webhook.")
-        await self.say(i, embed=embed)
+        view = View(self)
+        view.button("All claims", lambda i: self.flip_page(i, lambda: ("\U0001f3c6 Claims on the VPS", [
+            self.claim_line(c) + (f" \u00b7 gave up {c['gave_up']}" if c.get("gave_up") else "") for c in reversed(self.claims)], 15, lines)), BLUE)
+        view.button("Missed ones", lambda i: self.flip_page(i, lambda: ("Free but not claimed", [
+            f"**{m['name']}** \u00b7 {ago(m['at'])}\n{(m['why'] or 'claiming is off')[:150]}" for m in reversed(self.missed)], 12, lines)))
+        await self.say(i, embed=embed, view=view)
 
     async def open_log(self, i):
-        rows, size = [], 0
-        for line in reversed(self.lines):
-            size += len(line) + 1
-            if size > 1850:
-                break
-            rows.append(line.replace("```", "'''"))
-        await self.say(i, "```\n" + ("\n".join(reversed(rows)) or "nothing yet") + "\n```")
+        await self.flip_page(i, lambda: ("\U0001f4dc Log, newest first page", [r.replace("```", "\'\'\'")[:190] for r in reversed(self.lines)], 20,
+                                         lambda rows: "```\n" + "\n".join(reversed(rows)) + "\n```"))
 
     def settings(self):
         cfg = self.engine.cfg
@@ -608,10 +767,16 @@ class Panel:
                     BAD if cfg["snipe_mode"] else GOOD, row=0)
         view.choice("Most checks a second", [discord.SelectOption(label=f"{n} checks a second", value=str(n), default=n == cfg["max_per_second"])
                                              for n in SPEEDS], self.pick_speed, 1)
-        embed = discord.Embed(title="Settings", color=GREEN, description=(
+        view.button("Update and restart", self.do_restart, GRAY, "\U0001f504", 0)
+        embed = card("\u2699\ufe0f Settings", (
             f"Claiming is **{'on' if cfg['snipe_mode'] else 'off'}**\nAt most **{cfg['max_per_second']}** checks a second\n\n"
             f"Going slower helps if Meta starts to limit you.\nThis counts for the VPS{' and GitHub' if self.shared.linked else ' only'}."))
         return {"embed": embed, "view": view}
+
+    async def do_restart(self, i):
+        await i.response.edit_message(embed=card("\U0001f504 Restarting the VPS", "It gets the newest update and is back in about half a minute."), view=None)
+        self.log("restarting, from the panel")
+        self.restart()
 
     async def open_settings(self, i):
         await self.say(i, **self.settings())
@@ -633,7 +798,7 @@ class Panel:
             return await self.say(i, "GitHub is linked. What you change here goes to GitHub too, and its copy starts again with it.")
         await i.response.defer(ephemeral=True, thinking=True)
         repo, key = await self.shared.repo(), await self.shared.make_key()
-        embed = discord.Embed(title="Link GitHub", color=ORANGE, description=(
+        embed = card("\U0001f310 Link GitHub", (
             "Then your changes here count for GitHub's copy too.\n\n"
             f"**1.** Open [this page](https://github.com/{repo}/settings/keys/new)\n"
             "**2.** Title: `sniper panel`\n"

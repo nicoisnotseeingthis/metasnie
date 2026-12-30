@@ -12,7 +12,7 @@ sys.path[:0] = [os.path.dirname(os.path.dirname(os.path.abspath(__file__))), os.
 
 from test_headless import ROOT, Tool  # noqa: E402
 from core.panel import Problem, names_in  # noqa: E402
-from fake_discord import STRANGER, TOKEN, FakeDiscord, parts, words  # noqa: E402
+from fake_discord import STRANGER, TOKEN, FakeDiscord, words  # noqa: E402
 
 SNIPERS = [{"PROFILE_ID": "1", "fs": "top-secret-token", "username": "mine", "label": "sniper 1", "email": "one@example.com"},
            {"PROFILE_ID": "2", "fs": "second-token", "username": "other", "label": "sniper 2", "email": "two@example.com"}]
@@ -51,16 +51,16 @@ class Panel(Tool):
     async def test_it_shows_everything_and_keeps_itself_up_to_date(self):
         panel = await self.open()
         self.assertFalse(panel["flags"] & 64)
-        for text in ("Sniper panel", "sniper 1", "`mine`", "sniper 2", "41", "Not linked yet"):
+        for text in ("Sniper panel", "sniper 1", "**mine**", "sniper 2", "**41** names", "Not linked yet"):
             self.assertIn(text, words(panel))
         self.assertNotIn("@example.com", words(panel))      # everybody in the channel can read this one
-        await self.shows(panel, "1 priority every")
+        await self.shows(panel, "**1** priority, every")
         self.meta.taken.discard("name7")
-        await self.shows(panel, "`name7` \u00b7 sniper 1")
+        await self.shows(panel, "**name7** \u00b7 sniper 1")
         self.assertIn("**1** on the VPS", words(self.discord.messages[panel["id"]]))
-        claims = await self.discord.press(panel, "Claims")
+        claims = await self.discord.press(await self.discord.press(panel, "Claims"), "All claims")
         self.assertTrue(claims["flags"] & 64)
-        self.assertRegex(words(claims), r"`name7` \u00b7 sniper 1 \u00b7 \*\*[\d,]+ms\*\* \u00b7 <t:\d+:R>")
+        self.assertRegex(words(claims), r"\*\*name7\*\* \u00b7 sniper 1 \u00b7 `[\d,]+ms` \u00b7 <t:\d+:R>")
         self.assertIn("CLAIMED name7", words(await self.discord.press(panel, "Log")))
         moved = await self.discord.command()
         await self.until(lambda: panel["id"] not in self.discord.messages)      # only one panel at a time
@@ -110,14 +110,13 @@ class Panel(Tool):
         self.assertIn("locked", words(one))
         self.assertIn("GitHub's copy doesn't know about this", note["content"])
         self.assertEqual(self.read("lists/locked.txt").split("\n"), ["sniper 1", ""])
-        self.assertTrue(next(b for b in parts(one, 2) if b["label"] == "Change name")["disabled"])
-        await self.shows(panel, "\U0001f512 **sniper 1**")
+        await self.shows(panel, "\U0001f512 sniper 1")
         self.meta.taken.discard("name3")
         await self.until(lambda: self.said("CLAIMED name3 on sniper 2"))
         one, _ = await self.discord.press(one, "Unlock", answers=2)
         self.assertEqual(self.read("lists/locked.txt"), "")
         said = await self.discord.fill(await self.discord.press(one, "Change name"), "@brandnew")
-        self.assertIn("CLAIMED brandnew on sniper 1", said["content"])
+        self.assertIn("sniper 1 is now brandnew", words(said))
         self.assertEqual((self.meta.accounts["1"]["name"], self.meta.accounts["2"]["name"]), ("brandnew", "name3"))
 
     async def test_add_change_and_remove_snipers(self):
@@ -149,10 +148,10 @@ class Panel(Tool):
         self.meta.taken.update(("fresh", "Extra"))
         panel = await self.open()
         names = await self.discord.press(panel, "Names")
-        self.assertIn("**41** names, **1** with priority", words(names))
+        self.assertIn("**41** \u00b7 All names\n**1** \u00b7 Priority", words(names))
 
         async def do(label, text):
-            return (await self.discord.fill(await self.discord.press(names, label), text))["content"]
+            return words(await self.discord.fill(await self.discord.press(names, label), text))
         self.assertIn("Added `fresh`, `Extra`", await do("Add", "@fresh, Extra name1"))
         self.assertIn("With priority: `name2`", await do("Add with priority", "name2"))
         self.assertIn("doesn't look like a name", await do("Add", "what is <this>"))
@@ -162,7 +161,7 @@ class Panel(Tool):
         self.assertEqual((rows[-2:], "name5" in rows, len(rows)), (["fresh", "Extra"], False, 42))
         self.assertEqual(self.read("lists/priority.txt").split(), ["name1", "name2"])
         await self.until(lambda: self.meta.checked["fresh"])
-        self.assertIn("checked all the time", await do("Look one up", "fresh"))
+        self.assertIn("checked all the time", await do("Look up", "fresh"))
         self.assertIn("CLAIMED byhand", await do("Claim one now", "byhand"))
 
         settings = await self.discord.press(panel, "Settings")
