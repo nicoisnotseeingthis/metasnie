@@ -534,8 +534,10 @@ class Panel:
         await self.ask_who(i, "\u270f\ufe0f Change a name", "Which sniper gets a new name? This works for locked ones too.", self.ask_new_name)
 
     async def ask_catch(self, i):
-        await self.ask_who(i, "Catch a drop", "For a name that is about to be free, for example when you drop it from another account. "
-                           "The sniper you pick goes for it until it has it or you stop it.", self.ask_drop, self.engine.catches.values())
+        await self.ask_who(i, "Catch a drop", "**1.** Pick the sniper that should get the name, and type the name.\n"
+                           "**2.** Wait about 5 seconds, so it's warmed up.\n**3.** Drop the name on the other account.\n\n"
+                           "It goes for the name until it has it or you stop it. If the name is on one of your own snipers, it can move it "
+                           "for you, that's the fastest way.", self.ask_drop, self.engine.catches.values())
 
     async def ask_who(self, i, title, text, then, running=()):
         options = self.sniper_options()
@@ -592,17 +594,48 @@ class Panel:
                 raise Problem(f"{acc.nick} already has that name.")
             if busy or key in self.engine.catches:
                 raise Problem(f"{acc.nick} is already going for **{busy}**. Stop that one first." if busy else "Another sniper is already going for that.")
+            holder = self.engine.claimer.holder(key)
+            if holder:
+                return await self.offer_move(i, holder, acc_now)
             await i.response.defer(ephemeral=True, thinking=True)
             old, was_locked = acc_now.name, self.locked(acc_now)
             await self.follow(i, self.begin_catch(acc.id, names[0]), old, was_locked)
         await i.response.send_modal(Ask(self, f"Catch a drop with {acc.nick}"[:45], [
             ("Name", f"replaces {acc.name or 'the one it has'}"[:100], {"max_length": 40})], go))
 
+    async def offer_move(self, i, giver, taker):
+        async def ask(i):
+            async def go(i, new):
+                a, b = self.account(giver.id), self.account(taker.id)
+                names, name, old, was_locked = names_in(new), a.name, b.name, self.locked(b)
+                if len(names) > 1 or names[0].lower() == name.lower() or self.engine.claimer.holder(names[0].lower()):
+                    raise Problem("That has to be one new name that none of your snipers has.")
+                giver_locked = self.locked(a)
+                await i.response.defer(ephemeral=True, thinking=True)
+                worked, text = await self.engine.move(a, b, names[0])
+                self.refresh()
+                if a.name == names[0]:
+                    self.changed(a, name, giver_locked)
+                if worked:
+                    self.log(f"{name}: moved from {a.nick} to {b.nick} on the panel")
+                    embed, view = self.changed(b, old, was_locked)
+                    embed.description += f"\n{a.nick} is now **{a.name}**"
+                    return await self.say(i, embed=embed, view=view)
+                if a.name == names[0]:      # it's gone from there, so keep going for it
+                    return await self.follow(i, self.begin_catch(b.id, name), old, was_locked)
+                await self.say(i, embed=card(f"\u274c {name} is still on {a.nick}"[:256], text[:4000], RED))
+            await i.response.send_modal(Ask(self, f"Move {giver.name} to {taker.nick}"[:45], [
+                (f"New name for {giver.nick}"[:45], "any free name, because it can't be without one", {"max_length": 40})], go))
+        view = View(self)
+        view.button("Move it now", ask, BLUE)
+        await self.say(i, embed=card(f"{giver.nick} has {giver.name} right now"[:256], (
+            f"I can move it to **{taker.nick}**. {giver.nick} gets another name, and {taker.nick} is already claiming while it lets go. "
+            "Somebody else could still be faster, but that's the best chance there is.")), view=view)
+
     async def follow(self, i, job, old, was_locked):
         """Discord lets a private message change for 15 minutes. The sniper itself goes on for as long as it takes."""
         def now():
-            holder = self.engine.claimer.holder(job["name"].lower())
-            hint = f"\n{holder.nick} has it right now, so change that one's name and it gets caught." if holder and holder.id != job["id"] else ""
+            hint = "\n**It was free, but somebody else was faster.** Still trying, in case it gets free again." if job["missed"] else ""
             says = f"\nMeta says: {reason(job['says'])}" if job["says"] else ""
             return card(f"\u26a1 Going for {job['name']}", self.catch_line(job) + says + hint + "\n\nYou can close this, it goes on until it has the name.")
         view, end = View(self), asyncio.get_running_loop().time() + 780
