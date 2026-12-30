@@ -34,6 +34,10 @@ if os.environ.get("DISCORD_URL"):       # for the tests
     discord.gateway.DiscordWebSocket.DEFAULT_GATEWAY = URL(os.environ["DISCORD_URL"].replace("http", "ws", 1) + "/ws/")
 
 
+def link(bot):
+    return f"https://discord.com/oauth2/authorize?client_id={bot}&permissions={RIGHTS.value}&scope=bot+applications.commands"
+
+
 async def invite(token):
     """The link that puts the bot into a server. Raises ValueError when Discord doesn't know the token."""
     first = token.split(".")[0]
@@ -47,7 +51,7 @@ async def invite(token):
                 bot = (await r.json())["id"]
     if not bot.isdigit():
         raise ValueError
-    return f"https://discord.com/oauth2/authorize?client_id={bot}&permissions={RIGHTS.value}&scope=bot+applications.commands"
+    return link(bot)
 
 
 def ago(when):
@@ -178,21 +182,40 @@ class Panel:
         self.owners = {m.id for m in app.team.members} if app.team else {app.owner.id}
         bot.add_view(self.main_view())
 
-        @bot.tree.command(name="panel", description="Put the control panel in this channel")
+        self._command_in = ""       # not known yet
+        self._updates = bot.loop.create_task(self._keep_fresh(bot))
+        self._pause = 5
+        self.log("the Discord panel is ready")
+
+    async def _place_command(self, bot):
+        """Only the server with the panel's channel gets /panel. While the bot isn't in there, /panel says so everywhere."""
+        channel = bot.get_channel(self.home) if self.home else None
+        server = getattr(channel, "guild", None)
+        if self._command_in == (server and server.id):
+            return
+
         async def panel(i: discord.Interaction):
             if await self.allowed(i):
                 await self.open_here(i)
-        await bot.tree.sync()
-        self._updates = bot.loop.create_task(self._keep_fresh(bot))
-        self._pause = 5
-        self.log("the Discord panel is ready, type /panel in your server to see it")
+        bot.tree.clear_commands(guild=None)
+        bot.tree.add_command(app_commands.Command(name="panel", description="Show the control panel", callback=panel),
+                             guild=server, override=True)
+        try:
+            await bot.tree.sync()
+            if server:
+                await bot.tree.sync(guild=server)
+            self._command_in = server and server.id
+        except (discord.HTTPException, OSError, asyncio.TimeoutError) as e:
+            self._tell(f"could not set up /panel: {e}")
 
     async def _keep_fresh(self, bot):
         await bot.wait_until_ready()
+        self._changed.set()
         while not bot.is_closed():
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._changed.wait(), UPDATE_EVERY)
             self._changed.clear()
+            await self._place_command(bot)
             if self.home and self.place.get("channel") != self.home:
                 try:
                     await self._post(self.home)
@@ -252,9 +275,15 @@ class Panel:
         write_json(PLACE, self.place)
 
     async def allowed(self, i):
-        if i.user.id in self.owners:
+        if i.user.id not in self.owners:
+            text = "Only the owner of this bot can use the panel."
+        elif not self.home or i.channel_id == self.home:
             return True
-        await i.response.send_message("Only the owner of this bot can use the panel.", ephemeral=True)
+        elif self.bot.get_channel(self.home):
+            text = f"The panel only works in <#{self.home}>."
+        else:
+            text = f"I'm not in the server with the panel's channel yet. Add me there with this link:\n{link(self.bot.application_id)}"
+        await i.response.send_message(text, ephemeral=True)
         return False
 
     async def trouble(self, i, error):
@@ -271,16 +300,8 @@ class Panel:
             await i.response.send_message(text, ephemeral=True, **more)
 
     async def open_here(self, i):
-        if self.home and i.channel_id != self.home:
-            await i.response.defer(ephemeral=True, thinking=True)
-            if self.place.get("channel") != self.home:
-                try:
-                    await self._post(self.home)
-                except discord.HTTPException:
-                    raise Problem(f"I can't write in <#{self.home}> yet. Let the bot into that channel, then try again.") from None
-            return await self.say(i, f"The panel is in <#{self.home}>.")
         if i.guild_id and not (i.app_permissions.view_channel and i.app_permissions.send_messages):
-            raise Problem("I can't write in this channel. Use /panel in another one, or let the bot into this one first.")
+            raise Problem("I can't write in this channel. Give the bot access to it first: Edit Channel, Permissions, add the bot.")
         old, embed = self.place, self.main_embed()
         await i.response.send_message(embed=embed, view=self.main_view())
         message = await i.original_response()
