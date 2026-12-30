@@ -26,6 +26,8 @@ DEFAULTS = {
     "webhook_enabled": False,
     "webhook_url": "",
     "bot_token": "",
+    "panel_channel": "",
+    "paused": False,
     "webhook_template": "",
     "report_hours": 4,
     "theme_hue": 270,
@@ -45,6 +47,7 @@ def _number(cfg, key, low, high, cast):
 def tidy(cfg):
     for key in ("selected_list", "priority_list", "locked_list"):
         cfg[key] = str(cfg.get(key) or "").replace("\\", "/")
+    cfg["panel_channel"] = "".join(c for c in str(cfg.get("panel_channel") or "") if c.isdigit())
     _number(cfg, "concurrency", 1, 512, int)
     _number(cfg, "max_per_second", 1, 5000, int)
     _number(cfg, "timeout_total", 0.3, 30.0, float)

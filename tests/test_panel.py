@@ -71,7 +71,7 @@ class Panel(Tool):
 
     async def test_nobody_else_can_use_it(self):
         panel = await self.open()
-        for reply in (await self.discord.command(user=STRANGER), await self.discord.press(panel, "Pause VPS", STRANGER),
+        for reply in (await self.discord.command(user=STRANGER), await self.discord.press(panel, "Pause", STRANGER),
                       await self.discord.press(panel, "Snipers", STRANGER)):
             self.assertEqual((reply["content"], reply["flags"] & 64), ("Only the owner of this bot can use the panel.", 64))
         snipers = await self.discord.press(panel, "Snipers")
@@ -85,7 +85,7 @@ class Panel(Tool):
 
     async def test_pause_lasts_until_it_is_ended(self):
         panel = await self.open()
-        paused = await self.discord.press(panel, "Pause VPS")
+        paused = await self.discord.press(panel, "Pause")
         self.assertIn("Paused", words(paused))
         await asyncio.sleep(0.5)
         before = sum(self.meta.checked.values())

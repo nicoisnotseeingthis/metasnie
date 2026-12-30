@@ -176,6 +176,9 @@ class Runner:
                 say("Discord alerts are on, but no webhook is set. Put it in WEBHOOK_URL or secrets.json", "warn")
             if not await self.engine.start():
                 return 1
+            if self.cfg["paused"]:
+                self.engine.pause()
+                self.log("still paused, as set on the panel")
             if self.server:
                 self._news = asyncio.ensure_future(self._look_for_news(stop))
                 self._panel = asyncio.ensure_future(self._run_panel())

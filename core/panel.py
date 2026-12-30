@@ -132,6 +132,9 @@ class Bot(discord.Client):
     async def setup_hook(self):
         await self.panel.ready(self)
 
+    async def on_guild_join(self, _):
+        self.panel.refresh()
+
 
 class Panel:
     def __init__(self, token, engine, shared, log, claims=(), lines=()):
@@ -151,16 +154,14 @@ class Panel:
         """Whatever goes wrong on Discord, the search for names goes on. Ends only when the token doesn't work."""
         watch = asyncio.ensure_future(self._watch_github())
         self._pause = 5
-        if self.place.get("paused"):
-            self.engine.pause()
-            self.log("still paused, as set on the panel")
         try:
             while True:
                 self.bot = Bot(self)
                 try:
                     await self.bot.start(self.token)
                 except discord.LoginFailure:
-                    self.engine.pause(False)        # nobody could end the pause now
+                    if self.engine.paused:
+                        self.pause(False)       # nobody could end it now
                     return self.log("the Discord bot token doesn't work, so there is no panel. Set it again with --panel", "err")
                 except Exception as e:
                     self.log(f"the panel lost Discord, trying again in {self._pause}s: {type(e).__name__}: {e}", "warn")
@@ -192,6 +193,12 @@ class Panel:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._changed.wait(), UPDATE_EVERY)
             self._changed.clear()
+            if self.home and self.place.get("channel") != self.home:
+                try:
+                    await self._post(self.home)
+                except (discord.HTTPException, OSError, asyncio.TimeoutError) as e:
+                    self._tell(f"can't write in the panel's channel yet, is the bot in there? ({e})")
+                continue
             if "message" not in self.place:
                 continue
             embed = self.main_embed()
@@ -204,9 +211,27 @@ class Panel:
             except discord.NotFound:
                 self._remember(channel=None, message=None)
             except (discord.HTTPException, OSError, asyncio.TimeoutError) as e:
-                if str(e) != self._told:
-                    self._told = str(e)
-                    self.log(f"could not update the panel: {e}", "warn")
+                self._tell(f"could not update the panel: {e}")
+
+    def _tell(self, text):
+        if text != self._told:
+            self._told = text
+            self.log(text, "warn")
+
+    @property
+    def home(self):
+        return int(self.engine.cfg["panel_channel"] or 0)
+
+    async def _post(self, channel):
+        old = self.place
+        message = await self.bot.get_partial_messageable(channel).send(embed=self.main_embed(), view=self.main_view())
+        self._remember(channel=channel, message=message.id)
+        await self._drop(old)
+
+    async def _drop(self, old):
+        if "message" in old:
+            with contextlib.suppress(discord.HTTPException):
+                await self.bot.get_partial_messageable(old["channel"]).get_partial_message(old["message"]).delete()
 
     async def _watch_github(self):
         while True:
@@ -246,15 +271,21 @@ class Panel:
             await i.response.send_message(text, ephemeral=True, **more)
 
     async def open_here(self, i):
+        if self.home and i.channel_id != self.home:
+            await i.response.defer(ephemeral=True, thinking=True)
+            if self.place.get("channel") != self.home:
+                try:
+                    await self._post(self.home)
+                except discord.HTTPException:
+                    raise Problem(f"I can't write in <#{self.home}> yet. Let the bot into that channel, then try again.") from None
+            return await self.say(i, f"The panel is in <#{self.home}>.")
         if i.guild_id and not (i.app_permissions.view_channel and i.app_permissions.send_messages):
             raise Problem("I can't write in this channel. Use /panel in another one, or let the bot into this one first.")
         old, embed = self.place, self.main_embed()
         await i.response.send_message(embed=embed, view=self.main_view())
         message = await i.original_response()
         self._remember(channel=i.channel_id, message=message.id)
-        if "message" in old:
-            with contextlib.suppress(discord.HTTPException):
-                await self.bot.get_partial_messageable(old["channel"]).get_partial_message(old["message"]).delete()
+        await self._drop(old)
 
     # ---- the message everybody in the channel sees
 
@@ -292,7 +323,7 @@ class Panel:
     def main_view(self):
         view = View(self, timeout=None)
         paused = self.engine.paused
-        view.button("Go on" if paused else "Pause VPS", self.flip_pause, GOOD if paused else GRAY,
+        view.button("Go on" if paused else "Pause", self.flip_pause, GOOD if paused else GRAY,
                     "\u25b6\ufe0f" if paused else "\u23f8\ufe0f", 0, "sniper:pause")
         view.button("Snipers", self.open_snipers, BLUE, "\U0001f3af", 0, "sniper:snipers")
         view.button("Names", self.open_names, BLUE, "\U0001f4dd", 0, "sniper:names")
@@ -312,10 +343,13 @@ class Panel:
     def claim_line(c):
         return f"`{c['name']}` \u00b7 {c['nick']} \u00b7 **{ms(c.get('claim'))}** \u00b7 {ago(c['at'])}"
 
+    def pause(self, on):
+        self.engine.pause(on)
+        self.shared.setting("paused", on)
+        self.log("paused from the panel" if on else "going on, from the panel")
+
     async def flip_pause(self, i):
-        self.engine.pause(not self.engine.paused)
-        self._remember(paused=self.engine.paused)
-        self.log("paused from the panel" if self.engine.paused else "going on, from the panel")
+        self.pause(not self.engine.paused)
         embed = self.main_embed()
         await i.response.edit_message(embed=embed, view=self.main_view())
 
