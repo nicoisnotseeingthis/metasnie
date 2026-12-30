@@ -468,7 +468,7 @@ class Panel:
 
     def sniper_options(self, picked=None):
         return [discord.SelectOption(label=a.nick[:100], value=a.id, default=a.id == picked, emoji="\U0001f512" if self.locked(a) else None,
-                                     description=(a.name or "?")[:100]) for a in self.engine.claimer.accounts[:25]]
+                                     description=" \u00b7 ".join(filter(None, (a.name or "?", self.engine.claimer.unable(a))))[:100]) for a in self.engine.claimer.accounts[:25]]
 
     def snipers_view(self, picked=None):
         view = View(self)
@@ -534,19 +534,20 @@ class Panel:
         await self.ask_who(i, "\u270f\ufe0f Change a name", "Which sniper gets a new name? This works for locked ones too.", self.ask_new_name)
 
     async def ask_catch(self, i):
-        await self.ask_who(i, "Catch a drop", "**1.** Pick the sniper that should get the name, and type the name.\n"
-                           "**2.** Wait about 5 seconds, so it's warmed up.\n**3.** Drop the name on the other account.\n\n"
-                           "It goes for the name until it has it or you stop it. If the name is on one of your own snipers, it can move it "
-                           "for you, that's the fastest way.", self.ask_drop, self.engine.catches.values())
+        await self.ask_who(i, "Catch a drop", "**1.** Pick who should get the name, and type the name.\n**2.** Drop the name on the other account.\n\n"
+                           "It checks the name all the time and claims it the moment it's free. If the name is on one of your own snipers, "
+                           "it can move it for you.", self.ask_drop, self.engine.catches.values(), True)
 
-    async def ask_who(self, i, title, text, then, running=()):
+    async def ask_who(self, i, title, text, then, running=(), anyone=False):
         options = self.sniper_options()
         if not options:
             raise Problem("There are no snipers yet. Add one under **Snipers**.")
 
         async def chosen(i, key):
-            await then(i, self.account(key))
+            await then(i, self.account(key) if key != "any" else None)
         view, embed = View(self), card(title, text)
+        if anyone:
+            options = [discord.SelectOption(label="Any sniper that isn't locked", value="any", description="the best chance to get it"), *options[:24]]
         view.choice("Pick a sniper", options, chosen)
         running = list(running)[:20]
         if running:
@@ -556,8 +557,8 @@ class Panel:
         await self.say(i, embed=embed, view=view)
 
     def catch_line(self, job):
-        nick = next((a.nick for a in self.engine.claimer.accounts if a.id == job["id"]), "?")
-        return f"**{job['name']}** \u00b7 {nick} \u00b7 {job['tries']:,} tries \u00b7 started {ago(job['at'])}"
+        nick = next((a.nick for a in self.engine.claimer.accounts if a.id == job["id"]), "any sniper")
+        return f"**{job['name']}** \u00b7 {nick} \u00b7 checked {job['looks']:,} times \u00b7 started {ago(job['at'])}"
 
     def stopper(self, job):
         async def stop(i):
@@ -566,14 +567,14 @@ class Panel:
             await i.response.edit_message(embed=card(f"Stopped going for {job['name']}"), view=None)
         return stop
 
-    def begin_catch(self, key, name):
-        job = self.engine.catch(key, name)
+    def begin_catch(self, key, name, dropped=False):
+        job = self.engine.catch(key, name, dropped)
         self._remember(catching={**self.place.get("catching", {}), name.lower(): {"id": key, "name": name}})
 
         def over(_):
             if job["end"]:      # or it goes on after the restart
                 self._remember(catching={k: v for k, v in self.place.get("catching", {}).items() if k != name.lower()})
-                self.log(f"{name}: {job['end']} after {job['tries']} tries")
+                self.log(f"{name}: {job['end']}, checked {job['looks']} times, {job['tries']} claims")
         job["task"].add_done_callback(over)
         self.refresh()
         return job
@@ -586,22 +587,27 @@ class Panel:
 
     async def ask_drop(self, i, acc):
         async def go(i, name):
-            names, acc_now = names_in(name), self.account(acc.id)
-            key, busy = names[0].lower(), self.engine.claimer.reserved.get(acc.id)
+            names, acc_now = names_in(name), acc and self.account(acc.id)
+            key, busy = names[0].lower(), acc and self.engine.claimer.reserved.get(acc.id)
             if len(names) > 1:
                 raise Problem("Only one name at a time, please.")
-            if key == (acc_now.name or "").lower():
+            if acc and key == (acc_now.name or "").lower():
                 raise Problem(f"{acc.nick} already has that name.")
             if busy or key in self.engine.catches:
                 raise Problem(f"{acc.nick} is already going for **{busy}**. Stop that one first." if busy else "Another sniper is already going for that.")
             holder = self.engine.claimer.holder(key)
+            if holder and not acc:
+                raise Problem(f"{holder.nick} has that one. Pick the sniper it should go to, then I can move it.")
+            why = self.engine.claimer.unable(acc_now) if acc else None
+            if why or not acc and not self.engine.claimer.ready():
+                raise Problem(f"{acc.nick} can't claim right now: {why}. Pick another sniper, or wait for that." if why else
+                              "None of your unlocked snipers can claim right now. Look at **Snipers** to see why.")
             if holder:
                 return await self.offer_move(i, holder, acc_now)
             await i.response.defer(ephemeral=True, thinking=True)
-            old, was_locked = acc_now.name, self.locked(acc_now)
-            await self.follow(i, self.begin_catch(acc.id, names[0]), old, was_locked)
-        await i.response.send_modal(Ask(self, f"Catch a drop with {acc.nick}"[:45], [
-            ("Name", f"replaces {acc.name or 'the one it has'}"[:100], {"max_length": 40})], go))
+            await self.follow(i, self.begin_catch(acc and acc.id, names[0]))
+        await i.response.send_modal(Ask(self, f"Catch a drop with {acc.nick if acc else 'any sniper'}"[:45], [
+            ("Name", f"replaces {acc.name or 'the one it has'}"[:100] if acc else "for example entry", {"max_length": 40})], go))
 
     async def offer_move(self, i, giver, taker):
         async def ask(i):
@@ -622,21 +628,26 @@ class Panel:
                     embed.description += f"\n{a.nick} is now **{a.name}**"
                     return await self.say(i, embed=embed, view=view)
                 if a.name == names[0]:      # it's gone from there, so keep going for it
-                    return await self.follow(i, self.begin_catch(b.id, name), old, was_locked)
+                    return await self.follow(i, self.begin_catch(b.id, name, True))
                 await self.say(i, embed=card(f"\u274c {name} is still on {a.nick}"[:256], text[:4000], RED))
             await i.response.send_modal(Ask(self, f"Move {giver.name} to {taker.nick}"[:45], [
                 (f"New name for {giver.nick}"[:45], "any free name, because it can't be without one", {"max_length": 40})], go))
         view = View(self)
         view.button("Move it now", ask, BLUE)
         await self.say(i, embed=card(f"{giver.nick} has {giver.name} right now"[:256], (
-            f"I can move it to **{taker.nick}**. {giver.nick} gets another name, and {taker.nick} is already claiming while it lets go. "
+            f"I can move it to **{taker.nick}**. {giver.nick} gets another name, and {taker.nick} claims it in the same moment. "
             "Somebody else could still be faster, but that's the best chance there is.")), view=view)
 
-    async def follow(self, i, job, old, was_locked):
+    async def follow(self, i, job):
         """Discord lets a private message change for 15 minutes. The sniper itself goes on for as long as it takes."""
+        locked = {a.id for a in self.engine.claimer.accounts if self.locked(a)}
+
         def now():
-            hint = "\n**It was free, but somebody else was faster.** Still trying, in case it gets free again." if job["missed"] else ""
-            says = f"\nMeta says: {reason(job['says'])}" if job["says"] else ""
+            acc = next((a for a in self.engine.claimer.accounts if a.id == job["id"]), None)
+            wait = acc and self.engine.claimer.unable(acc)
+            hint = f"\n**{acc.nick} can't claim right now: {wait}**" if wait else \
+                "\n**It was free, but somebody else was faster.** Still trying, in case it gets free again." if job["missed"] else ""
+            says = f"\nClaimed {job['tries']} times, Meta says: {reason(job['says'])}" if job["tries"] else ""
             return card(f"\u26a1 Going for {job['name']}", self.catch_line(job) + says + hint + "\n\nYou can close this, it goes on until it has the name.")
         view, end = View(self), asyncio.get_running_loop().time() + 780
         view.button("Stop", self.stopper(job), BAD)
@@ -646,7 +657,7 @@ class Panel:
             if not job["task"].done():
                 await message.edit(embed=now())
         if job["won"]:
-            embed, view = self.changed(self.account(job["id"]), old, was_locked)
+            embed, view = self.changed(self.account(job["id"]), job["names"].get(job["id"]), job["id"] in locked)
             await message.edit(embed=embed, view=view)
         elif job["end"] and job["end"] != "stopped":
             await message.edit(embed=card(f"Not going for {job['name']} any more", job["end"]), view=None)
