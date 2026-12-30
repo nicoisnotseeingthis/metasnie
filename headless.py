@@ -338,7 +338,7 @@ def save_bot(text):
         raise ValueError
     link = run(invite(text))
     write_json(config.SECRETS, {**read_json(config.SECRETS, {}), "bot_token": text}, private=True)
-    return f"Saved. Now open this link to put the bot in your server:\n\n{link}\n\nThen type /panel in a channel there."
+    return f"Saved. Now open this link to put the bot in your server:\n\n{link}\n\nThen type /panel there."
 
 
 def save_accounts(text):

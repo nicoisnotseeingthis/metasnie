@@ -37,7 +37,7 @@ class Panel(Tool):
 
     async def open(self, **env):
         await self.begin(script=("-c", self.script), **env)
-        await self.until(self.discord.ready.is_set, 20)
+        await self.until(lambda: self.discord.commands, 20)
         return await self.discord.command()
 
     def nothing_secret(self):
@@ -228,7 +228,7 @@ class Panel(Tool):
         self.write(".venv/bin/python", f'#!/bin/sh\n[ "$2" = pip ] || exec "{sys.executable}" "$@"\n')
         os.chmod(os.path.join(self.dir, ".venv/bin/python"), 0o755)
         async with self.running("run.sh"):
-            await self.until(self.discord.ready.is_set, 25)
+            await self.until(lambda: self.discord.commands, 25)
             names = await self.discord.press(await self.discord.command(), "Names")
             await self.discord.fill(await self.discord.press(names, "Add"), "mypick")
             with open(os.path.join(other, "lists/names.txt"), "a") as f:
@@ -263,7 +263,7 @@ class Panel(Tool):
         self.assertIn("client_id=900000000000000001&permissions=84992", out)
         self.assertNotIn(TOKEN, out)
         self.assertIn("webhooks/1/x", self.read("secrets.json"))
-        await self.until(self.discord.ready.is_set, 20)
+        await self.until(lambda: self.discord.commands, 20)
         self.assertIn("Sniper panel", words(await self.discord.command()))
 
 
