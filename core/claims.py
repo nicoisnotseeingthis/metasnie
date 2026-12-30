@@ -296,10 +296,10 @@ class Claimer:
             return f"holds {self.holds(acc)}"
 
     def blocker(self, acc):
-        return self._excluded(acc) or self._unable(acc)
+        return self._excluded(acc) or self.unable(acc)
 
     @staticmethod
-    def _unable(acc):
+    def unable(acc):
         if acc.login_ok is False:
             return "login expired"
         if not acc.tokens:
@@ -383,7 +383,7 @@ class Claimer:
 
     def _candidates(self, key, by_hand):
         if isinstance(by_hand, Account):    # the one somebody picked, so a lock or its own name in other letters are fine
-            return [by_hand] if by_hand in self.accounts and not self._unable(by_hand) else []
+            return [by_hand] if by_hand in self.accounts and not self.unable(by_hand) else []
         ready = [a for a in self.ready() if (a.name or "").lower() != key]
         if by_hand:
             return ready
@@ -411,7 +411,7 @@ class Claimer:
 
     def _why_nobody(self, key, by_hand=False):
         if isinstance(by_hand, Account):
-            return self._unable(by_hand) or f"busy with {by_hand.target}"
+            return self.unable(by_hand) or f"busy with {by_hand.target}"
         def why(a):
             if (a.name or "").lower() == key:
                 return "already has it"
@@ -459,7 +459,6 @@ class Claimer:
         best = (None, meta.ERROR, "no answer")
         start = time.monotonic()
         slower_at, until = start + seconds, start + seconds + extra
-        most = 8 if isinstance(by_hand, Account) else 4     # at once per account
         latest, next_at, turn = until + 4, start + interval, 0
 
         def shoot(acc, seen=None):
@@ -522,7 +521,7 @@ class Claimer:
                 for _ in usable:
                     turn += 1
                     acc = usable[turn % len(usable)]
-                    if acc.in_flight < most:
+                    if acc.in_flight < 4:
                         shoot(acc)
                         break
 

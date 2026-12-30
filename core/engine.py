@@ -25,7 +25,7 @@ NO_ANSWER = "none"
 ANSWERS = {meta.TAKEN: "taken", meta.FREE: "looks free", meta.RATE: "TOO MANY REQUESTS", meta.UNKNOWN: "strange answer",
            NO_ANSWER: "no answer"}
 CLAIMABLE = ("SUCCESS", "OK_GENERIC")
-CATCH_FAST = 180        # seconds, after that a name somebody waits for is tried less often
+CATCH_FAST = 900        # seconds, after that a name somebody waits for is looked at less often
 WHY_NOT = {"ERROR_COLLISION": "taken", "ERROR_INVALID": "not a valid name", "ERROR_RESERVED": "reserved by Meta"}
 
 
@@ -699,15 +699,16 @@ class Engine:
         text = await self.claim_now(name, only=acc)
         return acc.name == name, text
 
-    def catch(self, profile_id, name):
-        """One account goes for one name until it has it."""
-        job = {"name": name, "id": profile_id, "at": time.time(), "tries": 0, "says": "", "missed": 0, "end": None, "won": False}
+    def catch(self, profile_id, name, dropped=False):
+        """One account, or with None whichever can, gets a name as soon as it's free."""
+        job = {"name": name, "id": profile_id, "at": time.time(), "looks": 0, "tries": 0, "says": "", "missed": 0, "end": None, "won": False,
+               "dropped": dropped, "names": {a.id: a.name for a in self.claimer.accounts}}
         self.catches[name.lower()] = job
         job["task"] = self._spawn(self._catch(job), self._catching)
         return job
 
     async def move(self, giver, taker, new):
-        """Gives a name to another of our accounts, which is already claiming it while the first one lets go of it."""
+        """Gives a name to another of our accounts, which claims it the moment the first one has let go of it."""
         name = giver.name
         status = await self.claimer.validate(new)
         if status and status not in CLAIMABLE:
@@ -715,15 +716,17 @@ class Engine:
         key = name.lower()
         self._handling.add(key)
         self.claimer.reserved[taker.id] = name
-        taking = asyncio.ensure_future(self.claim_now(name, 10.0, 0.06, only=taker))
+        giving = asyncio.ensure_future(self.claim_now(new, only=giver))
         try:
-            text = await self.claim_now(new, only=giver)
+            while giver.name != new and not giving.done():
+                await asyncio.sleep(0.005)
+            if giver.name == new:
+                text = await self.claim_now(name, only=taker)
+                await giving
             if giver.name != new:
-                return False, f"{giver.nick} couldn't change to {new}, so nothing was moved. {text}"
-            text = await taking
+                return False, f"{giver.nick} couldn't change to {new}, so nothing was moved. {await giving}"
             return (taker.name or "").lower() == key, text
         finally:
-            taking.cancel()
             self._handling.discard(key)
             self.claimer.reserved.pop(taker.id, None)
 
@@ -734,71 +737,64 @@ class Engine:
             job["task"].cancel()
 
     async def _catch(self, job):
-        """Looks at the page all the time, asks Meta's name check next to it, and tries to claim now and then anyway.
-        As soon as one of them says it's free, it fires everything. The first time also opens the connections for that."""
+        """Only looks until the name is free, because Meta limits an account that claims too much before that.
+        Then it claims like for any other name, and a few more times while the name stays free."""
         name, key, claimer = job["name"], job["name"].lower(), self.claimer
-        owner, began = claimer.holder(key), time.monotonic()
-        asked = tried = all_out = looked = -1e9
-        gap, page, chance, dropped, ask, single, looks = 1.0, None, True, False, None, None, set()
+        owner, began, one = claimer.holder(key), time.monotonic(), job["id"]
+        asked = looked = tried = -1e9
+        page, ask, looks, dropped, again = None, None, set(), job["dropped"], 0.0
         self._handling.add(key)     # nobody else here goes for it meanwhile
-        claimer.reserved[job["id"]] = name
+        if one:
+            claimer.reserved[one] = name
 
-        async def fire(acc, once, seconds=0.0):
-            before = acc.last_shot, self.claimer.shots
-            job["says"] = await self.claim_now(name, seconds, 0.06, only=acc, once=once)
-            if acc.last_shot != before[0]:
-                job["tries"] += 1 if once else max(1, self.claimer.shots - before[1])
+        async def fire(once=False):
+            shots = claimer.shots
+            job["says"] = await self.claim_now(name, only=acc, once=once)
+            job["tries"] += claimer.shots - shots
         try:
             while True:
-                acc = next((a for a in claimer.accounts if a.id == job["id"]), None)
-                if not acc:
+                acc = next((a for a in claimer.accounts if a.id == one), None)
+                if one and not acc:
                     job["end"] = "that sniper isn't there any more"
                     return
-                if (acc.name or "").lower() == key and acc.before is None:
-                    job["end"], job["won"] = "got it", True
-                    return
-                other = next((a for a in claimer.accounts if a not in (acc, owner) and (a.name or "").lower() == key), None)
-                if other:
-                    job["end"] = f"{other.nick} got it"
+                has = next((a for a in claimer.accounts if a is not owner and (a.name or "").lower() == key and a.before is None), None)
+                if has:
+                    job["won"] = not one or has is acc
+                    job["end"], job["id"] = f"{has.nick} got it", has.id
                     return
                 now = time.monotonic()
                 fresh = now - began < CATCH_FAST
-                if not ask and now - asked >= (1 if fresh else 5):
+                if not ask and now - asked >= 5:
                     asked, ask = now, asyncio.ensure_future(claimer.validate(name))
-                if len(looks) < 4 and now - looked >= (0.05 if fresh else 0.25):
+                if len(looks) < 12 and now - looked >= (0.02 if fresh else 0.1):
                     looked = now
                     looks.add(asyncio.ensure_future(self._probe(name)))
                 for look in [x for x in looks if x.done()]:
                     looks.discard(look)
                     before, seen = page, look.result()
+                    job["looks"] += 1
                     if seen in (meta.FREE, meta.TAKEN):
                         page = seen
-                        if before == meta.TAKEN and page == meta.FREE:
-                            chance = dropped = True
-                        job["missed"] += before == meta.FREE and page == meta.TAKEN
+                        dropped = dropped or before == meta.TAKEN and page == meta.FREE
+                        if before == meta.FREE and page == meta.TAKEN:
+                            job["missed"] += 1
+                            again = 0.0
                 if ask and ask.done():
-                    chance, ask = chance or ask.result() in CLAIMABLE, None
-                if page == meta.TAKEN:
-                    gap = 1.0
-                if single and single.done():
-                    single = None
-                if chance and now - all_out >= gap:
-                    if single:
-                        await single
-                        single = None
-                        if (acc.name or "").lower() == key:
-                            continue
-                    await fire(acc, False, 8.0 if dropped else 0.0)
-                    chance, dropped, all_out, tried, gap = False, False, time.monotonic(), time.monotonic(), min(30.0, 2 * gap)
-                elif not single and now - tried >= (0.5 if now - began < 60 else 2 if fresh else 15):
-                    tried, single = now, asyncio.ensure_future(fire(acc, True))
-                await asyncio.sleep(0.02 if fresh else 0.1)
+                    dropped, ask = dropped or ask.result() in CLAIMABLE, None
+                if dropped:
+                    dropped = False
+                    await fire()
+                    tried, again = time.monotonic(), 0.5
+                elif again and page == meta.FREE and now - tried >= again:
+                    await fire(once=True)
+                    tried, again = time.monotonic(), 1.5 * again if again < 20 else 0.0
+                await asyncio.sleep(0.005)
         finally:
-            for task in (ask, single, *looks):
+            for task in (ask, *looks):
                 if task:
                     task.cancel()
             self._handling.discard(key)
-            claimer.reserved.pop(job["id"], None)
+            claimer.reserved.pop(one, None)
             self.catches.pop(key, None)
             self._emit("state")
 
