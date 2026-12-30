@@ -630,7 +630,8 @@ class Live(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.3)
         self.assertEqual(self.titles(), ["Claimed  name7"])
         self.assertEqual(self.meta.hooks[0]["embeds"][0]["thumbnail"]["url"], "https://example.com/name7.png?a=1&b=2")
-        self.assertEqual(self.happened("claimed"), [{"name": "name7", "account": "account 1 (name7)"}])
+        claim, = self.happened("claimed")
+        self.assertEqual((claim["name"], claim["account"], claim["nick"]), ("name7", "account 1 (name7)", "account 1"))
 
     async def test_a_fake_ok_from_meta_is_not_a_claim(self):
         await self.launch()

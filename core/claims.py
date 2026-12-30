@@ -379,8 +379,8 @@ class Claimer:
 
     def _candidates(self, key, by_hand):
         ready = [a for a in self.ready() if (a.name or "").lower() != key]
-        if by_hand:
-            return ready
+        if by_hand:     # True, or the one account that has to do it
+            return [a for a in ready if by_hand is True or a is by_hand]
         ours = key in self.left or self.holder(key)
         return [a for a in ready if not self.just_won(a) and (not ours or self._is_spare(a))]
 

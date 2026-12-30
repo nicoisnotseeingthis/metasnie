@@ -13,7 +13,8 @@ import time
 
 from core import config, report, trace
 from core.engine import Engine
-from core.storage import ROOT, Accounts, DamagedFile, path_of, write_json, write_text
+from core.repo import Shared, git
+from core.storage import ROOT, Accounts, DamagedFile, path_of, read_json, write_json, write_text
 
 try:
     from uvloop import run
@@ -28,8 +29,10 @@ STATUS_EVERY = 30
 SAVE_EVERY = 60
 REPORT_AFTER = 60
 LOOK_EVERY = 300
+LOOK_FOR_BOT = 5
 TIME_TO_CLOSE = 600
 REQUESTS = path_of("state", "requests.log")
+CLAIMS = path_of("state", "claims.json")
 
 
 def say(text, tag="info"):
@@ -45,20 +48,6 @@ def write_creds():
     path = path_of("creds", "creds.json")
     if os.environ.get("CREDS_JSON") and not os.path.exists(path):
         write_text(path, os.environ["CREDS_JSON"], private=True)
-
-
-async def git(*args):
-    p = await asyncio.create_subprocess_exec(
-        "git", "-c", "user.name=bot", "-c", "user.email=bot@users.noreply.github.com", *args, cwd=ROOT,
-        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    try:
-        out, err = await asyncio.wait_for(p.communicate(), 60)
-    except asyncio.TimeoutError:
-        p.kill()
-        raise RuntimeError(f"git {args[0]} took too long") from None
-    if p.returncode:
-        raise RuntimeError(f"git {args[0]}: {err.decode(errors='replace').strip()[-200:]}")
-    return out.decode(errors="replace").strip()
 
 
 class ListSync:
@@ -113,24 +102,40 @@ class ListSync:
 class Runner:
     def __init__(self):
         write_creds()
+        self.server = bool(os.environ.get("RUNS_ON"))
+        self.lines = collections.deque(maxlen=200)
+        self.shared = Shared(self.log) if self.server else None
         self.cfg = config.load()
         self.stats = report.Stats()
+        try:
+            self.claims = collections.deque(read_json(CLAIMS, []), 200)
+        except DamagedFile:
+            self.claims = collections.deque(maxlen=200)
         # Not on GitHub: everybody can read the logs there, and 500 lines a second are too many for it.
-        self.engine = Engine(self.cfg, self.on_event, trace=trace.Trace(REQUESTS) if os.environ.get("RUNS_ON") else None)
+        self.engine = Engine(self.cfg, self.on_event, trace=trace.Trace(REQUESTS) if self.server else None)
         self._answers = collections.Counter()
         self.sync = None
         if os.environ.get("GITHUB_ACTIONS"):
             self.sync = ListSync([config.list_path(self.cfg), config.list_path(self.cfg, "priority_list")])
-        self._news = None
+        self._news = self.panel = self._panel = None
         self._mark = self._begin = time.monotonic()
+
+    def log(self, text, tag="info"):
+        say(text, tag)
+        self.lines.append(f"{time.strftime('%H:%M:%S')} {text}")
 
     def on_event(self, kind, **info):
         if kind == "log":
-            say(info["text"], info["tag"])
+            self.log(info["text"], info["tag"])
         elif kind == "login":
-            say(f"{info['account']}: login expired, it needs a fresh fs token", "err")
+            self.log(f"{info['account']}: login expired, it needs a fresh fs token", "err")
         elif kind == "claimed":
             self.stats.data["claims"].append(info["name"])
+            self.claims.append({"at": round(time.time()), **{k: info[k] for k in ("name", "nick", "claim", "took", "gave_up")}})
+            if self.server:
+                write_json(CLAIMS, list(self.claims))
+            if self.panel:
+                self.panel.refresh()
         elif kind == "found":
             self.stats.data["found"].append(info["name"])
         elif kind == "renamed" and self.sync:
@@ -171,12 +176,14 @@ class Runner:
                 say("Discord alerts are on, but no webhook is set. Put it in WEBHOOK_URL or secrets.json", "warn")
             if not await self.engine.start():
                 return 1
-            if os.environ.get("RUNS_ON"):
+            if self.server:
                 self._news = asyncio.ensure_future(self._look_for_news(stop))
+                self._panel = asyncio.ensure_future(self._run_panel())
             await self._watch(stop, limit)
         finally:
             if self._news:
                 self._news.cancel()
+            await self._close_panel()
             self.count()
             await self.engine.close()
             self.count()
@@ -184,11 +191,39 @@ class Runner:
                 await self.sync.close()
         return 0
 
+    async def _run_panel(self):
+        """Starts as soon as --panel has saved a token, and again when that one is replaced."""
+        used = ""
+        while True:
+            token = self.cfg["bot_token"]
+            if token and token != used:
+                used = token
+                try:
+                    from core.panel import Panel
+                    self.panel = Panel(token, self.engine, self.shared, self.log, self.claims, self.lines)
+                    await self.panel.run()
+                except Exception as e:
+                    self.log(f"no Discord panel: {e!r}", "warn")
+            await asyncio.sleep(LOOK_FOR_BOT)
+            with contextlib.suppress(DamagedFile):
+                self.cfg["bot_token"] = read_json(config.SECRETS, {}).get("bot_token") or ""
+
+    async def _close_panel(self):
+        try:
+            if self._panel:
+                self._panel.cancel()
+                await asyncio.wait([self._panel], timeout=5)
+            if self.shared:
+                await self.shared.close()
+        except Exception as e:
+            say(f"could not close the panel: {e!r}", "warn")
+
     async def _look_for_news(self, stop):
         """run.sh gets whatever is new on GitHub and starts the tool again with it."""
         try:
             known = await git("rev-parse", "@{u}")
-            while await git("rev-parse", "@{u}") == known:
+            while (new := await git("rev-parse", "@{u}")) == known or await self.shared.only_ours(known, new):
+                known = new
                 await asyncio.sleep(LOOK_EVERY)
                 try:
                     await git("fetch", "-q")
@@ -290,8 +325,17 @@ def is_json(text):
 def save_webhook(text):
     if not re.fullmatch(r"https://\S*discord(app)?\.com/api/\S*webhooks/\d+/\S+", text):
         raise ValueError
-    write_json(config.SECRETS, {"webhook_url": text}, private=True)
+    write_json(config.SECRETS, {**read_json(config.SECRETS, {}), "webhook_url": text}, private=True)
     return "Webhook saved."
+
+
+def save_bot(text):
+    from core.panel import invite
+    if not re.fullmatch(r"[\w-]{18,}\.[\w-]{5,}\.[\w-]{25,}", text):
+        raise ValueError
+    link = run(invite(text))
+    write_json(config.SECRETS, {**read_json(config.SECRETS, {}), "bot_token": text}, private=True)
+    return f"Saved. Now open this link to put the bot in your server:\n\n{link}\n\nThen type /panel in a channel there."
 
 
 def save_accounts(text):
@@ -303,11 +347,14 @@ def save_accounts(text):
     return f"{len(rows)} saved: " + ", ".join(str(r["label"] or r["username"] or r["PROFILE_ID"]) for r in rows)
 
 
-def setup():
-    """Asks for the webhook and the accounts and saves them on this machine."""
-    questions = (("your Discord webhook", "It starts with https://discord.com/api/webhooks/", bool, save_webhook),
-                 ("your accounts, the same text as in the GitHub secret CREDS_JSON",
-                  "It starts with [ and has PROFILE_ID and fs in it", is_json, save_accounts))
+WEBHOOK = ("your Discord webhook", "It starts with https://discord.com/api/webhooks/", bool, save_webhook)
+ACCOUNTS = ("your accounts, the same text as in the GitHub secret CREDS_JSON",
+            "It starts with [ and has PROFILE_ID and fs in it", is_json, save_accounts)
+BOT = ("your Discord bot token", "It's the long text you get after Reset Token on the bot's page", bool, save_bot)
+
+
+def setup(questions):
+    """Asks for these things and saves them on this machine."""
     fd = sys.stdin.fileno()
     if not os.isatty(fd):
         print("This only works in a terminal.")
@@ -335,6 +382,7 @@ def main():
     parser.add_argument("--show", nargs="*", metavar="NAME", help="show every request live, or only the ones for some names")
     if termios:
         parser.add_argument("--setup", action="store_true", help="add webhook and accounts, then exit")
+        parser.add_argument("--panel", action="store_true", help="add the Discord bot for the control panel, then exit")
     args = parser.parse_args()
     limit = int(os.environ.get("MAX_RUNTIME") or 0)
     if limit:       # the next run on GitHub can't start before this one has ended
@@ -342,8 +390,8 @@ def main():
         timer.daemon = True
         timer.start()
     try:
-        if termios and args.setup:
-            return setup()
+        if termios and (args.setup or args.panel):
+            return setup([BOT] if args.panel else [WEBHOOK, ACCOUNTS])
         if args.show is not None:
             return show(args.show)
         return run(check() if args.check else Runner().run())
@@ -351,7 +399,7 @@ def main():
         say(f"{e}. Fix or delete that file, nothing was changed.", "err")
         return 2
     except (KeyboardInterrupt, EOFError):
-        return 1 if termios and args.setup else 0
+        return 1 if termios and (args.setup or args.panel) else 0
 
 
 if __name__ == "__main__":

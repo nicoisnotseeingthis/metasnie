@@ -50,6 +50,21 @@ def read_json(path, default):
         raise DamagedFile(f"{os.path.relpath(path, ROOT)} is not valid JSON ({e})") from e
 
 
+def edit_names(path, add=(), remove=()):
+    """Changes only these lines, so notes and the order stay."""
+    remove = {n.lower() for n in remove}
+    with _lock:
+        try:
+            with open(path, encoding="utf-8-sig", errors="surrogateescape") as f:
+                rows = f.read().splitlines()
+        except FileNotFoundError:
+            rows = []
+        rows = [r for r in rows if r.strip().lower() not in remove]
+        there = {r.strip().lower() for r in rows}
+        rows += [n for n in add if n.lower() not in there]
+        write_text(path, "".join(r + "\n" for r in rows))
+
+
 def read_names(path):
     try:
         with open(path, encoding="utf-8-sig", errors="replace") as f:
