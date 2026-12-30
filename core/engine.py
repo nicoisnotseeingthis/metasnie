@@ -25,6 +25,7 @@ NO_ANSWER = "none"
 ANSWERS = {meta.TAKEN: "taken", meta.FREE: "looks free", meta.RATE: "TOO MANY REQUESTS", meta.UNKNOWN: "strange answer",
            NO_ANSWER: "no answer"}
 CLAIMABLE = ("SUCCESS", "OK_GENERIC")
+CATCH_FAST = 180        # seconds, after that a name somebody waits for is tried less often
 WHY_NOT = {"ERROR_COLLISION": "taken", "ERROR_INVALID": "not a valid name", "ERROR_RESERVED": "reserved by Meta"}
 
 
@@ -71,6 +72,7 @@ class Engine:
         self._slot = None
         self._run = None
         self._handling = set()
+        self.catches, self._catching = {}, set()
         self._fires = collections.deque()
         self._picks = collections.deque(maxlen=31)
         self._announced = {}
@@ -195,6 +197,9 @@ class Engine:
             await asyncio.wait([self._run])
 
     async def close(self):
+        for task in list(self._catching):
+            task.cancel()
+        await asyncio.gather(*self._catching, return_exceptions=True)
         await self.stop()
         if self.claimer:
             await self.claimer.close()
@@ -667,13 +672,14 @@ class Engine:
             return f"{name} is AVAILABLE", True
         return await self.claim_now(name), True
 
-    async def claim_now(self, name, seconds=0.0, interval=0.1, only=None):
-        rounds = int(seconds / interval) if seconds else None
+    async def claim_now(self, name, seconds=0.0, interval=0.1, only=None, once=False):
+        rounds = 0 if once else int(seconds / interval) if seconds else None
         key = name.lower()
         busy = key in self._handling
         self._handling.add(key)     # or the watcher would take the name for another account in between
         try:
-            result = await self.claimer.claim(name, None, rounds, interval if seconds else None, by_hand=only or True)
+            result = await self.claimer.claim(name, None, rounds, interval if seconds else None, gentle=once,
+                                              by_hand=only or True)
         finally:
             if not busy:
                 self._handling.discard(key)
@@ -692,6 +698,77 @@ class Engine:
             return False, f"Meta says {name} is {WHY_NOT.get(status, status)}."
         text = await self.claim_now(name, only=acc)
         return acc.name == name, text
+
+    def catch(self, profile_id, name):
+        """One account goes for one name until it has it."""
+        job = {"name": name, "id": profile_id, "at": time.time(), "tries": 0, "says": "", "end": None, "won": False}
+        self.catches[name.lower()] = job
+        job["task"] = self._spawn(self._catch(job), self._catching)
+        return job
+
+    def stop_catch(self, key):
+        job = self.catches.get(key)
+        if job:
+            job["end"] = "stopped"
+            job["task"].cancel()
+
+    async def _catch(self, job):
+        """Looks at the page all the time, asks Meta's name check next to it, and tries to claim now and then anyway.
+        As soon as one of them says it's free, it fires everything."""
+        name, key, claimer = job["name"], job["name"].lower(), self.claimer
+        owner, began = claimer.holder(key), time.monotonic()
+        asked = tried = all_out = -1e9
+        gap, page, chance, ask, single = 1.0, None, False, None, None
+        self._handling.add(key)     # nobody else here goes for it meanwhile
+        claimer.reserved[job["id"]] = name
+
+        async def fire(acc, once):
+            job["says"] = await self.claim_now(name, only=acc, once=once)
+            job["tries"] += 1
+        try:
+            while True:
+                acc = next((a for a in claimer.accounts if a.id == job["id"]), None)
+                if not acc:
+                    job["end"] = "that sniper isn't there any more"
+                    return
+                if (acc.name or "").lower() == key and acc.before is None:
+                    job["end"], job["won"] = "got it", True
+                    return
+                other = next((a for a in claimer.accounts if a not in (acc, owner) and (a.name or "").lower() == key), None)
+                if other:
+                    job["end"] = f"{other.nick} got it"
+                    return
+                now = time.monotonic()
+                fresh = now - began < CATCH_FAST
+                if not ask and now - asked >= (1 if fresh else 5):
+                    asked, ask = now, asyncio.ensure_future(claimer.validate(name))
+                before, page = page, await self._probe(name) or page
+                chance = chance or page == meta.FREE and before == meta.TAKEN
+                if ask and ask.done():
+                    chance, ask = chance or ask.result() in CLAIMABLE, None
+                if page == meta.TAKEN:
+                    gap = 1.0
+                if single and single.done():
+                    single = None
+                if chance and now - all_out >= gap:
+                    if single:
+                        await single
+                        single = None
+                        if (acc.name or "").lower() == key:
+                            continue
+                    await fire(acc, False)
+                    chance, all_out, tried, gap = False, time.monotonic(), time.monotonic(), min(30.0, 2 * gap)
+                elif not single and now - tried >= (2 if fresh else 15):
+                    tried, single = now, asyncio.ensure_future(fire(acc, True))
+                await asyncio.sleep(0.1 if fresh else 0.25)
+        finally:
+            for task in (ask, single):
+                if task:
+                    task.cancel()
+            self._handling.discard(key)
+            claimer.reserved.pop(job["id"], None)
+            self.catches.pop(key, None)
+            self._emit("state")
 
     async def self_test(self):
         """Tries everything once without claiming or posting anything. Yields (ok, text) lines."""

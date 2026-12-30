@@ -58,10 +58,10 @@ class Panel(Tool):
         self.meta.taken.discard("name7")
         await self.shows(panel, "**name7** \u00b7 sniper 1")
         self.assertIn("**1** on the VPS", words(self.discord.messages[panel["id"]]))
-        claims = await self.discord.press(await self.discord.press(panel, "Claims"), "All claims")
+        claims = await self.discord.pick(panel, "claims")
         self.assertTrue(claims["flags"] & 64)
         self.assertRegex(words(claims), r"\*\*name7\*\* \u00b7 sniper 1 \u00b7 `[\d,]+ms` \u00b7 <t:\d+:R>")
-        self.assertIn("CLAIMED name7", words(await self.discord.press(panel, "Log")))
+        self.assertIn("CLAIMED name7", words(await self.discord.pick(panel, "log")))
         moved = await self.discord.command()
         await self.until(lambda: panel["id"] not in self.discord.messages)      # only one panel at a time
         self.assertIn(moved["id"], self.discord.messages)
@@ -72,11 +72,11 @@ class Panel(Tool):
     async def test_nobody_else_can_use_it(self):
         panel = await self.open()
         for reply in (await self.discord.command(user=STRANGER), await self.discord.press(panel, "Pause", STRANGER),
-                      await self.discord.press(panel, "Snipers", STRANGER)):
+                      await self.discord.pick(panel, "snipers", STRANGER)):
             self.assertEqual((reply["content"], reply["flags"] & 64), ("Only the owner of this bot can use the panel.", 64))
-        snipers = await self.discord.press(panel, "Snipers")
+        snipers = await self.discord.pick(panel, "snipers")
         self.assertIn("Only the owner", (await self.discord.pick(snipers, "1", STRANGER))["content"])
-        form = await self.discord.press(await self.discord.press(panel, "Names"), "Add")
+        form = await self.discord.press(await self.discord.pick(panel, "names"), "Add")
         self.assertIn("Only the owner", (await self.discord.fill(form, "sneaky", user=STRANGER))["content"])
         self.assertNotIn("sneaky", self.read("lists/names.txt"))
         self.assertFalse(self.said("paused"))
@@ -102,7 +102,7 @@ class Panel(Tool):
 
     async def test_lock_rename_and_unlock_a_sniper(self):
         panel = await self.open()
-        snipers = await self.discord.press(panel, "Snipers")
+        snipers = await self.discord.pick(panel, "snipers")
         self.assertIn("one@example.com", words(snipers))
         one = await self.discord.pick(snipers, "1")
         self.assertIn("ready", words(one))
@@ -122,7 +122,7 @@ class Panel(Tool):
     async def test_add_change_and_remove_snipers(self):
         self.meta.account("3", "third", fs="fresh-token")
         panel = await self.open()
-        snipers = await self.discord.press(panel, "Snipers")
+        snipers = await self.discord.pick(panel, "snipers")
 
         async def add(*texts):
             return (await self.discord.fill(await self.discord.press(snipers, "Add a sniper"), *texts))["content"]
@@ -132,11 +132,11 @@ class Panel(Tool):
         self.assertIn("sniper 3 is added", await add("sniper 3", "three@example.com", "3", "fresh-token"))
         saved = {r["PROFILE_ID"]: r for r in json.loads(self.read("creds/creds.json"))}
         self.assertEqual((sorted(saved), saved["3"]["email"], saved["1"]["fs"]), (["1", "2", "3"], "three@example.com", "top-secret-token"))
-        snipers = await self.discord.press(panel, "Snipers")
+        snipers = await self.discord.pick(panel, "snipers")
         three = await self.discord.pick(snipers, "3")
-        self.assertIn("kept the old one", (await self.discord.fill(await self.discord.press(three, "New login"), "wrong"))["content"])
+        self.assertIn("kept the old one", (await self.discord.fill(await self.discord.press(three, "Login and email"), "wrong", ""))["content"])
         self.meta.accounts["3"]["fs"] = "newer-token"
-        self.assertIn("logged in", (await self.discord.fill(await self.discord.press(three, "New login"), "newer-token"))["content"])
+        self.assertIn("logged in", (await self.discord.fill(await self.discord.press(three, "Login and email"), "newer-token", ""))["content"])
         sure = await self.discord.press(three, "Remove")
         self.assertEqual(len(json.loads(self.read("creds/creds.json"))), 3)
         self.assertIn("removed", (await self.discord.press(sure, "Yes, remove sniper 3"))["content"])
@@ -147,13 +147,14 @@ class Panel(Tool):
     async def test_names_and_settings(self):
         self.meta.taken.update(("fresh", "Extra"))
         panel = await self.open()
-        names = await self.discord.press(panel, "Names")
+        names = await self.discord.pick(panel, "names")
         self.assertIn("**41** \u00b7 All names\n**1** \u00b7 Priority", words(names))
 
         async def do(label, text):
             return words(await self.discord.fill(await self.discord.press(names, label), text))
         self.assertIn("Added `fresh`, `Extra`", await do("Add", "@fresh, Extra name1"))
-        self.assertIn("With priority: `name2`", await do("Add with priority", "name2"))
+        there = await self.discord.fill(await self.discord.press(names, "Add"), "name2")
+        self.assertIn("With priority now: `name2`", words(await self.discord.press(there, "Give it priority")))
         self.assertIn("doesn't look like a name", await do("Add", "what is <this>"))
         self.assertIn("Removed `name5`", await do("Remove", "NAME5 nope".replace("NAME5", "name5")))
         self.assertIn("None of these", await do("Remove", "nope"))
@@ -162,9 +163,8 @@ class Panel(Tool):
         self.assertEqual(self.read("lists/priority.txt").split(), ["name1", "name2"])
         await self.until(lambda: self.meta.checked["fresh"])
         self.assertIn("checked all the time", await do("Look up", "fresh"))
-        self.assertIn("CLAIMED byhand", await do("Claim one now", "byhand"))
 
-        settings = await self.discord.press(panel, "Settings")
+        settings = await self.discord.pick(panel, "settings")
         self.assertIn("**200** checks", words(settings))
         self.assertIn("**100** checks", words(await self.discord.pick(settings, "100")))
         off = await self.discord.press(settings, "Turn claiming off")
@@ -180,7 +180,7 @@ class Panel(Tool):
     async def test_changes_reach_github_once_it_is_linked(self):
         origin, other = self.publish()
         panel = await self.open()
-        names = await self.discord.press(panel, "Names")
+        names = await self.discord.pick(panel, "names")
 
         async def add(name):
             self.meta.taken.add(name)
@@ -191,7 +191,7 @@ class Panel(Tool):
         self.assertIn("only on the VPS", await add("early"))
         await asyncio.sleep(1.5)
         self.assertNotIn("early", there())
-        steps = await self.discord.press(panel, "GitHub")
+        steps = await self.discord.pick(panel, "github")
         key = self.read("creds/github_key.pub").strip()
         self.assertIn(key, words(steps))
         self.assertNotIn("PRIVATE", words(steps))
@@ -228,7 +228,7 @@ class Panel(Tool):
         os.chmod(os.path.join(self.dir, ".venv/bin/python"), 0o755)
         async with self.running("run.sh"):
             await self.until(lambda: self.discord.commands, 25)
-            names = await self.discord.press(await self.discord.command(), "Names")
+            names = await self.discord.pick(await self.discord.command(), "names")
             await self.discord.fill(await self.discord.press(names, "Add"), "mypick")
             with open(os.path.join(other, "lists/names.txt"), "a") as f:
                 f.write("theirs\n")

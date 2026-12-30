@@ -77,6 +77,7 @@ class Claimer:
         self.store = store or Accounts()
         self.ssl = ssl
         self.accounts = []
+        self.reserved = {}              # profile id -> the name it is waiting for
         self.held, self.left = self.store.history()
         self.trace = None
         self.fakes = {}
@@ -287,6 +288,8 @@ class Claimer:
     def _excluded(self, acc):
         if not acc.enabled:
             return "switched off"
+        if acc.id in self.reserved:
+            return f"going for {self.reserved[acc.id]}"
         if self.locked() & {acc.nick.lower(), (acc.name or "").lower()}:
             return "locked"
         if self.cfg.get("protect_names") and self.holds(acc):
