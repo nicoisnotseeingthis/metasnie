@@ -111,6 +111,8 @@ class Runner:
             self.claims = collections.deque(read_json(CLAIMS, []), 200)
         except DamagedFile:
             self.claims = collections.deque(maxlen=200)
+        self.missed = collections.deque(maxlen=200)
+        self._stop = None
         # Not on GitHub: everybody can read the logs there, and 500 lines a second are too many for it.
         self.engine = Engine(self.cfg, self.on_event, trace=trace.Trace(REQUESTS) if self.server else None)
         self._answers = collections.Counter()
@@ -138,6 +140,7 @@ class Runner:
                 self.panel.refresh()
         elif kind == "found":
             self.stats.data["found"].append(info["name"])
+            self.missed.append({"at": round(time.time()), "name": info["name"], "why": info["why"]})
         elif kind == "renamed" and self.sync:
             self.sync.changed()
 
@@ -164,6 +167,7 @@ class Runner:
 
     async def run(self):
         stop, loop = asyncio.Event(), asyncio.get_running_loop()
+        self._stop = stop
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
                 loop.add_signal_handler(sig, stop.set)
@@ -203,7 +207,7 @@ class Runner:
                 used = token
                 try:
                     from core.panel import Panel
-                    self.panel = Panel(token, self.engine, self.shared, self.log, self.claims, self.lines)
+                    self.panel = Panel(token, self.engine, self.shared, self.log, self.claims, self.lines, self.missed, self._stop.set)
                     await self.panel.run()
                 except Exception as e:
                     self.log(f"no Discord panel: {e!r}", "warn")

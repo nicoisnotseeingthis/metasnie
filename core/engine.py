@@ -653,7 +653,7 @@ class Engine:
         self.found += 1
         self.log(f"AVAILABLE {entry.name}" + (f" - not claimed: {why}" if why else ""), "available")
         self.discord.available(entry.name, why)
-        self._emit("found", name=entry.name)
+        self._emit("found", name=entry.name, why=why)
 
     # ---- things a person asks for
 
@@ -681,6 +681,17 @@ class Engine:
             return f"{name}: not claimed ({result.detail})"
         self.claimed += 1
         return self._report_win(name, result)
+
+    async def change_name(self, acc, name):
+        """Somebody picked the account, so a lock doesn't matter. Returns whether it worked, and what to say."""
+        holder = self.claimer.holder(name.lower())
+        if holder and (holder is not acc or acc.name == name):
+            return False, f"{holder.nick} already has {holder.name}." + ("" if holder is acc else " Change that one first.")
+        status = None if holder else await self.claimer.validate(name)
+        if status and status not in CLAIMABLE:
+            return False, f"Meta says {name} is {WHY_NOT.get(status, status)}."
+        text = await self.claim_now(name, only=acc)
+        return acc.name == name, text
 
     async def self_test(self):
         """Tries everything once without claiming or posting anything. Yields (ok, text) lines."""
