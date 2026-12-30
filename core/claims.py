@@ -459,6 +459,7 @@ class Claimer:
         best = (None, meta.ERROR, "no answer")
         start = time.monotonic()
         slower_at, until = start + seconds, start + seconds + extra
+        most = 8 if isinstance(by_hand, Account) else 4     # at once per account
         latest, next_at, turn = until + 4, start + interval, 0
 
         def shoot(acc, seen=None):
@@ -521,7 +522,7 @@ class Claimer:
                 for _ in usable:
                     turn += 1
                     acc = usable[turn % len(usable)]
-                    if acc.in_flight < 4:
+                    if acc.in_flight < most:
                         shoot(acc)
                         break
 
