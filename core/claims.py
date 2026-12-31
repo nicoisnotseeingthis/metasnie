@@ -15,6 +15,8 @@ LET_GO = 600                # a name we gave up can look taken for a while befor
 LAST_IN_LINE = 6 * 3600
 KEEP_TRYING = 2.0           # Meta often hands a name out only a second or two after it starts to look free
 VERIFY_DELAYS = (0.2, 0.4, 0.8, 1.5, 3.0, 6.0)
+MOST, WITHIN = 15, 20.0      # claims per account in that many seconds, because Meta limits an account that sends more and more
+REST_ALL = 60.0             # when Meta limits two accounts that close together, the others stay out of it for as long
 NO_ACCOUNT = "no account"
 
 
@@ -49,6 +51,7 @@ class Account:
         self.last_in_line_until = 0.0
         self.in_flight = 0
         self.last_shot = self.last_asked = 0.0
+        self.recent = collections.deque(maxlen=MOST)
         self.won_in = None
         self.target = None
 
@@ -81,6 +84,8 @@ class Claimer:
         self.held, self.left = self.store.history()
         self.trace = None
         self.fakes = {}
+        self.over = set()               # names that somebody else has got while we were still claiming
+        self.limited_at = self.rest_until = -1e9
         self.shots = self.cooldowns = self.false_wins = 0
         self.first_shot_ms = collections.deque(maxlen=500)
         self._idle = None
@@ -296,7 +301,8 @@ class Claimer:
             return f"holds {self.holds(acc)}"
 
     def blocker(self, acc):
-        return self._excluded(acc) or self.unable(acc)
+        resting = self.rest_until - time.monotonic()
+        return self._excluded(acc) or self.unable(acc) or (f"resting {resting:.0f}s, Meta limits the others" if resting > 0 else None)
 
     @staticmethod
     def unable(acc):
@@ -360,6 +366,7 @@ class Claimer:
         body, start = acc.form + meta.claim_variables(acc.id, name), time.perf_counter()
         self.shots += 1
         acc.last_shot = time.monotonic()
+        acc.recent.append(acc.last_shot)
         if seen_at is not None:
             self.first_shot_ms.append((time.perf_counter() - seen_at) * 1000)
         try:
@@ -423,14 +430,17 @@ class Claimer:
         first = await self._wait_for_one(key, by_hand, patience)
         if not first:
             return Result(NO_ACCOUNT, self._why_nobody(key, by_hand))
-        used = [first]
+        used, shots, began, paced = [first], self.shots, time.monotonic(), not interval
         interval = interval or self.cfg["snipe_interval"]
         seconds = interval * (self.cfg["snipe_rounds"] if rounds is None else rounds)
         extra = KEEP_TRYING if rounds is None and seconds else 0.0
         try:
             acc, kind, detail, doubted = await self._volley(name, used, seen_at, 1 if gentle else self.cfg["snipe_burst"],
-                                                            interval, seconds, extra, by_hand)
+                                                            interval, seconds, extra, by_hand, paced)
             if kind != meta.WON:
+                if self.shots - shots > 2:
+                    self._log(f"{name}: {self.shots - shots} claims in {time.monotonic() - began:.1f}s with "
+                              f"{', '.join(a.nick for a in used)}, but Meta says: {detail}")
                 return Result(kind, detail, acc)
             done, answered_in = time.perf_counter(), acc.won_in
             self._let_go([a for a in used if a is not acc])
@@ -451,29 +461,33 @@ class Claimer:
             acc.target = None
         self._idle.set()
 
-    async def _volley(self, name, used, seen_at, burst, interval, seconds, extra, by_hand):
-        """One account fires, every `interval` at first and half as often in the extra time. Another one joins if that
-        account has a problem, and once if the name was refused, because that can be about the account too."""
+    async def _volley(self, name, used, seen_at, burst, interval, seconds, extra, by_hand, paced):
+        """One account fires, a few times at once and then less and less often, or with a pace that somebody picked every
+        `interval`. Another one joins if that account has a problem, and once if the name was refused, because that can be
+        about the account too."""
         pending, usable, errors, later = set(), [], collections.Counter(), collections.Counter()
         refused, doubted = [], []
         best = (None, meta.ERROR, "no answer")
         start = time.monotonic()
-        slower_at, until = start + seconds, start + seconds + extra
+        until = start + seconds + extra
         latest, next_at, turn = until + 4, start + interval, 0
 
         def shoot(acc, seen=None):
             acc.in_flight += 1
             pending.add(self._spawn(self._shot(acc, name, seen)))
 
+        def spent(acc):
+            return paced and len(acc.recent) == MOST and acc.recent[0] > time.monotonic() - WITHIN
+
         def join(acc, seen=None):
             if acc not in used:
                 used.append(acc)
             usable.append(acc)
-            for n in range(burst):
+            for n in range(1 if acc is not used[0] and any(a not in usable for a in used) or spent(acc) else burst):
                 shoot(acc, None if n else seen)
 
         def more_to_come():
-            return bool(usable) and next_at < until + interval / 2
+            return any(not spent(a) for a in usable) and next_at < until + interval / 2 and name.lower() not in self.over
 
         join(used[0], seen_at)
         while True:
@@ -517,11 +531,13 @@ class Claimer:
             if stuck and (other := self._pick(name.lower(), by_hand)):
                 join(other)
             if more and usable and time.monotonic() >= next_at:
-                next_at = max(next_at + (interval if next_at < slower_at else 2 * interval), time.monotonic())
+                if paced:
+                    interval = max(interval, min(0.3, 1.5 * interval))
+                next_at = max(next_at + interval, time.monotonic())
                 for _ in usable:
                     turn += 1
                     acc = usable[turn % len(usable)]
-                    if acc.in_flight < 4:
+                    if acc.in_flight < 4 and not spent(acc):
                         shoot(acc)
                         break
 
@@ -531,7 +547,11 @@ class Claimer:
             return
         self.cooldowns += 1
         acc.strikes += 1
-        acc.cool_until = time.monotonic() + min(3600, 90 * 2 ** (acc.strikes - 1))
+        now = time.monotonic()
+        acc.cool_until = now + min(3600, 90 * 2 ** (acc.strikes - 1))
+        if now - self.limited_at < REST_ALL:
+            self.rest_until = now + REST_ALL
+        self.limited_at = now
 
     async def _settle(self, acc, name):
         """Use the profile page as proof that the name really arrived."""

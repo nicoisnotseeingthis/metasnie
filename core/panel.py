@@ -644,8 +644,9 @@ class Panel:
 
         def now():
             acc = next((a for a in self.engine.claimer.accounts if a.id == job["id"]), None)
-            wait = acc and self.engine.claimer.unable(acc)
-            hint = f"\n**{acc.nick} can't claim right now: {wait}**" if wait else \
+            wait = self.engine.claimer.unable(acc) if acc else None if job["id"] or self.engine.claimer.ready() else \
+                "Meta limits them, so they take a short break"
+            hint = f"\n**{acc.nick if acc else 'Your snipers'} can't claim right now: {wait}**" if wait else \
                 "\n**It was free, but somebody else was faster.** Still trying, in case it gets free again." if job["missed"] else ""
             says = f"\nClaimed {job['tries']} times, Meta says: {reason(job['says'])}" if job["tries"] else ""
             return card(f"\u26a1 Going for {job['name']}", self.catch_line(job) + says + hint + "\n\nYou can close this, it goes on until it has the name.")
