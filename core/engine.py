@@ -743,14 +743,18 @@ class Engine:
         owner, began, one = claimer.holder(key), time.monotonic(), job["id"]
         asked = looked = tried = -1e9
         page, ask, looks, dropped, again = None, None, set(), job["dropped"], 0.0
+        said, gone, firing = False, 0, None
         self._handling.add(key)     # nobody else here goes for it meanwhile
         if one:
             claimer.reserved[one] = name
 
         async def fire(once=False):
             shots = claimer.shots
-            job["says"] = await self.claim_now(name, only=acc, once=once)
-            job["tries"] += claimer.shots - shots
+            claimer.over.discard(key)
+            says = await self.claim_now(name, only=acc, once=once)
+            if claimer.shots > shots:
+                job["says"] = says
+                job["tries"] += claimer.shots - shots
         try:
             while True:
                 acc = next((a for a in claimer.accounts if a.id == one), None)
@@ -764,7 +768,7 @@ class Engine:
                     return
                 now = time.monotonic()
                 fresh = now - began < CATCH_FAST
-                if not ask and now - asked >= 5:
+                if not ask and now - asked >= 5 and any(claimer.unable(a) is None for a in claimer.accounts):
                     asked, ask = now, asyncio.ensure_future(claimer.validate(name))
                 if len(looks) < 12 and now - looked >= (0.02 if fresh else 0.1):
                     looked = now
@@ -776,21 +780,28 @@ class Engine:
                     if seen in (meta.FREE, meta.TAKEN):
                         page = seen
                         dropped = dropped or before == meta.TAKEN and page == meta.FREE
-                        if before == meta.FREE and page == meta.TAKEN:
+                        gone = gone + 1 if page == meta.TAKEN else 0
+                        if gone == 3 and again:     # the answer to a claim that worked can still be on its way
                             job["missed"] += 1
                             again = 0.0
-                if ask and ask.done():
-                    dropped, ask = dropped or ask.result() in CLAIMABLE, None
-                if dropped:
-                    dropped = False
-                    await fire()
-                    tried, again = time.monotonic(), 0.5
-                elif again and page == meta.FREE and now - tried >= again:
-                    await fire(once=True)
-                    tried, again = time.monotonic(), 1.5 * again if again < 20 else 0.0
+                            claimer.over.add(key)
+                if ask and ask.done():      # only when the answer changes, because it can say yes to a name nobody gets
+                    before, said, ask = said, ask.result() in CLAIMABLE if ask.result() else said, None
+                    dropped = dropped or said and not before
+                if firing and firing.done():
+                    firing, tried = firing.result(), time.monotonic()
+                if firing:
+                    pass
+                elif dropped:
+                    dropped, again = False, 1.0
+                    firing = asyncio.ensure_future(fire())
+                elif again and (page == meta.FREE or said) and now - tried >= again:
+                    again = min(60.0, 2 * again)
+                    firing = asyncio.ensure_future(fire(once=True))
                 await asyncio.sleep(0.005)
         finally:
-            for task in (ask, *looks):
+            claimer.over.discard(key)
+            for task in (ask, firing, *looks):
                 if task:
                     task.cancel()
             self._handling.discard(key)
