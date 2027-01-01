@@ -1,9 +1,11 @@
 """The copy of the repository on this machine, and how changes made here get to GitHub."""
 import asyncio
+import base64
 import contextlib
 import json
 import os
 import re
+import time
 
 import aiohttp
 
@@ -15,6 +17,7 @@ HOST_KEY = "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqK
 TREE = path_of("state", "share")
 MEMORY = path_of("state", "shared.json")
 SETTINGS = "checker_config.json"
+API = os.environ.get("GITHUB_API_URL") or "https://api.github.com"
 GONE = ""       # stands for the whole file, when a list is deleted
 
 
@@ -31,6 +34,68 @@ async def git(*args, cwd=ROOT, env=None):
     if p.returncode:
         raise RuntimeError(f"git {args[0]}: {err.decode(errors='replace').strip()[-200:]}")
     return out.decode(errors="replace").strip()
+
+
+async def _ask_github(token, method, path, **body):
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20), trust_env=True, headers=headers) as s, \
+            s.request(method, f"{API}/repos/{path}", json=body or None) as r:
+        text = await r.text()
+        if r.status == 401:
+            raise RuntimeError("GitHub doesn't know that token, or it has run out")
+        if r.status in (403, 404):
+            raise RuntimeError("that token isn't allowed to do this. It needs this repository, with Secrets and Actions on \"Read and write\"")
+        if r.status >= 300:
+            raise RuntimeError(f"GitHub answered HTTP {r.status}")
+        return json.loads(text) if text else {}
+
+
+async def give_accounts(token, repo, rows):
+    """Puts the accounts into the secret that GitHub's copy reads when it starts."""
+    from nacl.public import PublicKey, SealedBox
+    key = await _ask_github(token, "GET", f"{repo}/actions/secrets/public-key")
+    sealed = SealedBox(PublicKey(base64.b64decode(key["key"]))).encrypt(json.dumps(rows).encode())
+    await _ask_github(token, "PUT", f"{repo}/actions/secrets/CREDS_JSON", encrypted_value=base64.b64encode(sealed).decode(), key_id=key["key_id"])
+
+
+async def start_github(token, repo):
+    """Starts GitHub's copy, or starts it again when it's running."""
+    await _ask_github(token, "POST", f"{repo}/actions/workflows/op_checker.yml/dispatches", ref="main")
+
+
+class Talk:
+    """Each copy of the tool leaves a note on GitHub about how it's doing, and reads the one of the other copy.
+    The notes are outside of the branches, so they start nothing, and a new one replaces the old one."""
+
+    EVERY, LATE = 120, 600      # seconds
+
+    def __init__(self, me, other, push):
+        self.me, self.other, self._push = me, other, push
+        self.heard = None
+
+    @staticmethod
+    def _place(who):
+        return f"refs/status/{who.lower()}"
+
+    async def tell(self, note):
+        tree = await git("hash-object", "-t", "tree", "-w", "/dev/null")
+        await self._push(await git("commit-tree", tree, "-m", json.dumps(note)), self._place(self.me))
+
+    async def hear(self):
+        place = self._place(self.other)
+        try:
+            await git("fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin", f"+{place}:{place}")
+        except RuntimeError as e:
+            if "remote ref" in str(e):      # it never said anything
+                return
+            raise
+        with contextlib.suppress(ValueError, TypeError, KeyError):
+            note = json.loads(await git("log", "-1", "--format=%B", place))
+            self.heard = {**note, "at": float(note["at"])}
+
+    def silent(self):
+        """Seconds since the last note, or None when there never was one."""
+        return max(0.0, time.time() - self.heard["at"]) if self.heard else None
 
 
 class Shared:
@@ -136,9 +201,17 @@ class Shared:
         await git("reset", "-q", "--hard", upstream, cwd=TREE)
         return upstream.split("/", 1)[1]
 
+    async def push_note(self, commit, place):
+        if self.linked:
+            await self._to_github(f"+{commit}:{place}")
+
     async def _push(self, branch, *options):
+        await self._to_github(*options, what=f"HEAD:{branch}", cwd=TREE)
+
+    async def _to_github(self, *options, what=None, cwd=ROOT):
         ssh = f"ssh -i '{KEY}' -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile='{HOSTS}' -o StrictHostKeyChecking=yes"
-        await git("push", "-q", *options, await self._address(), f"HEAD:{branch}", cwd=TREE, env={"GIT_SSH_COMMAND": ssh})
+        *options, what = (*options, what) if what else options
+        await git("push", "-q", *options, await self._address(), what, cwd=cwd, env={"GIT_SSH_COMMAND": ssh})
 
     async def _address(self):
         repo = await self.repo()
@@ -176,7 +249,7 @@ class Shared:
         repo = await self.repo()
         if not repo:
             return None
-        url = f"https://api.github.com/repos/{repo}/actions/workflows/op_checker.yml/runs?status=in_progress&per_page=1"
+        url = f"{API}/repos/{repo}/actions/workflows/op_checker.yml/runs?status=in_progress&per_page=1"
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15), trust_env=True) as s, s.get(url) as r:
             rows = json.loads(await r.text()).get("workflow_runs") if r.status == 200 else None
         if rows is None:

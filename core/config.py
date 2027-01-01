@@ -4,7 +4,7 @@ from .storage import path_of, read_json, write_json
 
 CONFIG = path_of("checker_config.json")
 SECRETS = path_of("secrets.json")
-SECRET_KEYS = ("webhook_url", "bot_token")
+SECRET_KEYS = ("webhook_url", "bot_token", "github_token")
 
 DEFAULTS = {
     "concurrency": 64,
@@ -26,6 +26,7 @@ DEFAULTS = {
     "webhook_enabled": False,
     "webhook_url": "",
     "bot_token": "",
+    "github_token": "",
     "panel_channel": "",
     "paused": False,
     "webhook_template": "",
