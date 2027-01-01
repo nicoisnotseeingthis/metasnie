@@ -23,6 +23,7 @@ UPDATE_EVERY = 30       # Discord is strict about changing older messages often
 GITHUB_EVERY = 300
 RIGHTS = discord.Permissions(view_channel=True, send_messages=True, embed_links=True, read_message_history=True)
 COLOR, RED = 0x2F6FED, 0xED4245
+STAYS = 24 * 3600       # seconds that a button or a form keeps working
 SPEEDS = (500, 400, 300, 200, 100)
 NEW_TOKEN = ("Most often it's dead because that account was logged out in the browser. Log in again in a private window, copy the "
              "cookie called **fs**, and close the window without logging out.")
@@ -107,7 +108,7 @@ class Problem(Exception):
 
 
 class View(ui.View):
-    def __init__(self, panel, timeout=840):
+    def __init__(self, panel, timeout=STAYS):
         super().__init__(timeout=timeout)
         self.panel = panel
 
@@ -134,10 +135,12 @@ class View(ui.View):
 class Ask(ui.Modal):
     """A small form. Each field is a label, an example and more options for the text box."""
 
-    def __init__(self, panel, title, fields, then):
-        super().__init__(title=title, timeout=840)
+    def __init__(self, panel, title, fields, then, key=None):
+        """With a key from Panel.forms it still works when the tool was restarted while somebody was filling it in."""
+        super().__init__(title=title, timeout=STAYS, **({"custom_id": f"form:{key}"} if key else {}))
         self.panel, self.then = panel, then
-        self.boxes = [ui.TextInput(label=label, placeholder=hint, **{"max_length": 300, **more}) for label, hint, more in fields]
+        self.boxes = [ui.TextInput(label=label, placeholder=hint, **{"max_length": 300, **more}, **({"custom_id": f"box:{n}"} if key else {}))
+                      for n, (label, hint, more) in enumerate(fields)]
         for box in self.boxes:
             self.add_item(box)
 
@@ -165,6 +168,15 @@ class Bot(discord.Client):
     async def on_guild_join(self, _):
         self.panel.refresh()
 
+    async def on_interaction(self, i):
+        if i.type in (discord.InteractionType.component, discord.InteractionType.modal_submit):
+            await asyncio.sleep(0.1)
+            if not i.extras.get("known") and not i.response.is_done():
+                try:
+                    await self.panel.from_before(i)
+                except Exception as e:
+                    await self.panel.trouble(i, e)
+
 
 class Panel:
     def __init__(self, token, engine, shared, log, claims=(), lines=(), missed=(), restart=None):
@@ -173,6 +185,7 @@ class Panel:
         self.bot, self.owners = None, set()
         self._github, self._shown, self._told = "", None, None
         self._changed = asyncio.Event()
+        self.forms = {"sniper": self.add_sniper, "list": self.add_list}
         try:
             self.place = read_json(PLACE, {})
         except DamagedFile:
@@ -303,7 +316,19 @@ class Panel:
         self._shown = None
         write_json(PLACE, self.place)
 
+    async def from_before(self, i):
+        """A button or a form that was opened before the last restart."""
+        if not await self.allowed(i):
+            return
+        then = self.forms.get((i.data.get("custom_id") or "").removeprefix("form:"))
+        if not then:
+            raise Problem("I was restarted after you opened that. Please open it again from the panel.")
+        boxes = [box for row in i.data.get("components", ()) for box in row.get("components") or [row.get("component") or {}]]
+        said = {box.get("custom_id"): box.get("value") or "" for box in boxes}
+        await then(i, *(said.get(f"box:{n}", "").strip() for n in range(len(boxes))))
+
     async def allowed(self, i):
+        i.extras["known"] = True
         if i.user.id not in self.owners:
             text = "Only the owner of this bot can use the panel."
         elif not self.home or i.channel_id == self.home:
@@ -319,7 +344,8 @@ class Panel:
         error = getattr(error, "original", error)
         if not isinstance(error, Problem):
             self.log(f"panel: {type(error).__name__}: {error}", "err")
-        await self.say(i, str(error) if isinstance(error, Problem) else f"That didn't work: {type(error).__name__}")
+        with contextlib.suppress(discord.HTTPException):
+            await self.say(i, str(error) if isinstance(error, Problem) else f"That didn't work: {type(error).__name__}")
 
     async def say(self, i, text="", **more):
         """Only the person who clicked sees it."""
@@ -739,38 +765,39 @@ class Panel:
         view.button(f"Yes, remove {acc.nick}"[:80], go, BAD)
         await self.say(i, f"Remove **{acc.nick}** (`{acc.name}`) from the tool? The Meta account itself stays as it is.", view=view)
 
-    async def ask_sniper(self, i):
-        async def go(i, nick, email, profile, fs):
-            number = re.search(r"profiles?/(\d+)", profile) or re.search(r"\d{6,}", profile) or re.fullmatch(r"\d+", profile)
-            if not number:
-                raise Problem("That's not a profile ID. It's the long number in the address when you open "
-                              "accountscenter.meta.com \u2192 Profiles \u2192 that profile. You can also paste the whole address.")
-            claimer, profile, fs = self.engine.claimer, number[number.lastindex or 0], token_in(fs)
-            if any(a.nick.lower() == nick.lower() for a in claimer.accounts):
-                raise Problem(f"There is a {nick} already, so call this one something else.")
-            if any(r["PROFILE_ID"] == profile for r in claimer.store.load()):
-                raise Problem("That one is already there. Pick it in the list and press **Login and email** instead.")
-            await i.response.defer(ephemeral=True, thinking=True)
-            claimer.store.add(profile, fs)
-            claimer.store.update(profile, label=nick, email=email or None)
+    async def add_sniper(self, i, nick, email, profile, fs):
+        await i.response.defer(ephemeral=True, thinking=True)
+        number = re.search(r"profiles?/(\d+)", profile) or re.search(r"\d{6,}", profile) or re.fullmatch(r"\d+", profile)
+        if not number:
+            raise Problem("That's not a profile ID. It's the long number in the address when you open "
+                          "accountscenter.meta.com \u2192 Profiles \u2192 that profile. You can also paste the whole address.")
+        claimer, profile, fs = self.engine.claimer, number[number.lastindex or 0], token_in(fs)
+        if any(a.nick.lower() == nick.lower() for a in claimer.accounts):
+            raise Problem(f"There is a {nick} already, so call this one something else.")
+        if any(r["PROFILE_ID"] == profile for r in claimer.store.load()):
+            raise Problem("That one is already there. Pick it in the list and press **Login and email** instead.")
+        claimer.store.add(profile, fs)
+        claimer.store.update(profile, label=nick, email=email or None)
+        await claimer.reload()
+        acc = self.account(profile)
+        if acc.login_ok is False:
+            claimer.store.remove(profile)
             await claimer.reload()
-            acc = self.account(profile)
-            if acc.login_ok is False:
-                claimer.store.remove(profile)
-                await claimer.reload()
-                self.log(f"{nick} not added, Meta didn't accept its token ({acc.login_says})", "warn")
-                raise Problem(f"Meta doesn't accept that token, so I didn't add it. {NEW_TOKEN}\n-# Meta's answer: {acc.login_says}")
-            self._changed.set()
-            text = f"{nick} is added on the VPS" + (f" and logged in as **{acc.name}**." if acc.tokens and acc.name else ".")
-            if not acc.tokens:
-                text += f" But Meta didn't answer the login yet{f' ({acc.login_says})' if acc.login_says else ''}, so I keep trying."
-            elif not acc.name:
-                text += f" But I can't find a Horizon profile with the ID {profile}, so please check that number."
-            await self.say(i, text + " For GitHub's copy, add it to the secret CREDS_JSON too.")
+            self.log(f"{nick} not added, Meta didn't accept its token ({acc.login_says})", "warn")
+            raise Problem(f"Meta doesn't accept that token, so I didn't add it. {NEW_TOKEN}\n-# Meta's answer: {acc.login_says}")
+        self._changed.set()
+        text = f"{nick} is added on the VPS" + (f" and logged in as **{acc.name}**." if acc.tokens and acc.name else ".")
+        if not acc.tokens:
+            text += f" But Meta didn't answer the login yet{f' ({acc.login_says})' if acc.login_says else ''}, so I keep trying."
+        elif not acc.name:
+            text += f" But I can't find a Horizon profile with the ID {profile}, so please check that number."
+        await self.say(i, text + " For GitHub's copy, add it to the secret CREDS_JSON too.")
+
+    async def ask_sniper(self, i):
         await i.response.send_modal(Ask(self, "Add a sniper", [
             ("What to call it", f"sniper {len(self.engine.claimer.accounts) + 1}", {"max_length": 40}),
             ("Email", "only shown on Discord", {"required": False}), ("Profile ID", "the long number, or the address with it", {"max_length": 300}),
-            ("fs token", "the value of the cookie called fs", {"max_length": 4000})], go))
+            ("fs token", "the value of the cookie called fs", {"max_length": 4000})], self.add_sniper, "sniper"))
 
     # ---- names
 
@@ -889,28 +916,29 @@ class Panel:
         self.refresh()
         await i.response.edit_message(content=None, **self.lists_page())
 
-    async def ask_list(self, i):
-        async def go(i, title, text):
-            name, names = re.sub(r"\s+", "-", title), names_in(text)
-            taken = {n.lower() for n in (*config.lists(self.engine.cfg), "main", "priority", "locked", "text_content")}
-            if not re.fullmatch(r"[\w-]{1,30}", name):
-                raise Problem("Only letters, numbers, spaces and - in the name of a list, please.")
-            if name.lower() in taken:
-                raise Problem(f"There is a list called {name} already. Switch to it to add names.")
-            if len(config.lists(self.engine.cfg)) >= 25:
-                raise Problem("25 lists is the most that fits in Discord's menu. Delete one first.")
-            self.shared.names(f"lists/{name}.txt", add=names)
-            self.log(f"new list {name} with {len(names)} names, from the panel")
-            view = View(self)
+    async def add_list(self, i, title, text):
+        name, names = re.sub(r"\s+", "-", title), names_in(text)
+        taken = {n.lower() for n in (*config.lists(self.engine.cfg), "main", "priority", "locked", "text_content")}
+        if not re.fullmatch(r"[\w-]{1,30}", name):
+            raise Problem("Only letters, numbers, spaces and - in the name of a list, please.")
+        if name.lower() in taken:
+            raise Problem(f"There is a list called {name} already. Switch to it to add names.")
+        if len(config.lists(self.engine.cfg)) >= 25:
+            raise Problem("25 lists is the most that fits in Discord's menu. Delete one first.")
+        self.shared.names(f"lists/{name}.txt", add=names)
+        self.log(f"new list {name} with {len(names)} names, from the panel")
+        view = View(self)
 
-            async def use(i):
-                await self.switch_list(i, name)
-            view.button("Use it now", use, BLUE)
-            await self.say(i, f"Made the list **{name}** with {len(names):,} name{'s' * (len(names) != 1)}." + self.where(), view=view)
+        async def use(i):
+            await self.switch_list(i, name)
+        view.button("Use it now", use, BLUE)
+        await self.say(i, f"Made the list **{name}** with {len(names):,} name{'s' * (len(names) != 1)}." + self.where(), view=view)
+
+    async def ask_list(self, i):
         await i.response.send_modal(Ask(self, "New list", [
             ("What it's called", "for example 3 letters", {"max_length": 30}),
             ("Names", "with spaces, commas or new lines between them. You can add more later.",
-             {"style": discord.TextStyle.paragraph, "max_length": 4000})], go))
+             {"style": discord.TextStyle.paragraph, "max_length": 4000})], self.add_list, "list"))
 
     async def ask_delete(self, i):
         others = {name: file for name, (file, _) in self.lists().items()
