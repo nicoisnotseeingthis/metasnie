@@ -13,6 +13,7 @@ trap stop INT TERM
 me=$(cksum run.sh)
 pause=2
 while true; do
+  git add -A lists    # so a list that was made here and is on GitHub by now doesn't stop the update
   git pull -q --rebase --autostash || echo "could not update, running the version that is here"
   [ -z "$(git ls-files -u)" ] || git reset -q --hard    # changes made here that don't fit any more stay in git stash
   [ "$(cksum run.sh)" = "$me" ] || exec sh run.sh

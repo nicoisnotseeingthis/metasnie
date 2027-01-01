@@ -524,14 +524,11 @@ class App(ctk.CTk):
     def load_lists(self):
         folder = storage.path_of("lists")
         os.makedirs(folder, exist_ok=True)
-        extra = os.path.basename(self.cfg["priority_list"])
-        files = sorted(f for f in os.listdir(folder) if f.endswith(".txt") and f != extra)
-        current = os.path.basename(self.cfg["selected_list"])
-        if files and current not in files:
-            current = files[0]
-            self.set("selected_list", f"lists/{current}")
-        self.list_menu.configure(values=files or ["no lists yet"])
-        self.list_menu.set(current if files else "no lists yet")
+        found = {name: file for name, file in config.lists(self.cfg).items() if os.path.exists(storage.path_of(file))}
+        if found and self.cfg["selected_list"] not in found.values():
+            self.use_list(next(iter(found.values())))
+        self.list_menu.configure(values=list(found) or ["no lists yet"])
+        self.list_menu.set(config.list_name(self.cfg) if found else "no lists yet")
         self.fill(self.list_box, config.list_path(self.cfg))
         self.fill(self.priority_box, config.list_path(self.cfg, "priority_list"))
         self.count_list()
@@ -559,9 +556,13 @@ class App(ctk.CTk):
         self.learned.configure(text=f"Added by themselves because they changed hands in the last {HOT_DAYS} days: "
                                     + ", ".join(moved[:40]) if moved else "")
 
+    def use_list(self, file):
+        for key, value in config.choose(file).items():
+            self.set(key, value)
+
     def pick_list(self, name):
-        if name.endswith(".txt"):
-            self.set("selected_list", f"lists/{name}")
+        if name in config.lists(self.cfg):
+            self.use_list(config.lists(self.cfg)[name])
             self.load_lists()
             if self.snap and self.snap["running"]:
                 self.log("the new list is used the next time you press Start")

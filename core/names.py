@@ -113,6 +113,10 @@ class NameBook:
                 out.append(None)
         return out
 
+    def use(self, list_file, priority_file):
+        self.list_file, self.priority_file, self._stamp = list_file, priority_file, None
+        self.reload()
+
     def reload(self):
         """Pick up edits to the list files without a restart. Returns True when something changed."""
         stamp = self._file_stamp()

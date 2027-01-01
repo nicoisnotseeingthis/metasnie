@@ -15,6 +15,7 @@ HOST_KEY = "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqK
 TREE = path_of("state", "share")
 MEMORY = path_of("state", "shared.json")
 SETTINGS = "checker_config.json"
+GONE = ""       # stands for the whole file, when a list is deleted
 
 
 async def git(*args, cwd=ROOT, env=None):
@@ -53,6 +54,10 @@ class Shared:
     def names(self, file, add=(), remove=()):
         self._change(file, {**{n.lower(): n for n in add}, **{n.lower(): None for n in remove}})
 
+    def delete(self, file):
+        self.waiting.pop(file, None)
+        self._change(file, {GONE: None})
+
     def setting(self, key, value):
         self._change(SETTINGS, {key: value})
 
@@ -64,9 +69,12 @@ class Shared:
 
     @staticmethod
     def _apply(path, wishes):
+        if GONE in wishes and os.path.exists(path):
+            os.remove(path)
+        wishes = {k: v for k, v in wishes.items() if k != GONE}
         if path.endswith(".json"):
             write_json(path, {**read_json(path, {}), **wishes})
-        else:
+        elif wishes:
             edit_names(path, [n for n in wishes.values() if n], [k for k, n in wishes.items() if not n])
 
     def _save(self):

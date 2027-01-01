@@ -80,6 +80,29 @@ def list_path(cfg, key="selected_list"):
     return name if os.path.isabs(name) else path_of(*name.split("/")) if name else ""
 
 
+def lists(cfg):
+    """What each list is called -> its file. Every text file in the folder is one, and each has its own priority names."""
+    main = DEFAULTS["selected_list"]
+    try:
+        files = sorted(f for f in os.listdir(path_of("lists")) if f.endswith(".txt") and f not in ("priority.txt", "locked.txt"))
+    except FileNotFoundError:
+        files = []
+    found = {"main": main, **{f[:-4]: f"lists/{f}" for f in files if f"lists/{f}" != main}}
+    if main != cfg["selected_list"] and not os.path.exists(path_of(*main.split("/"))):
+        del found["main"]
+    return found
+
+
+def list_name(cfg):
+    return next((name for name, file in lists(cfg).items() if file == cfg["selected_list"]), os.path.basename(cfg["selected_list"]))
+
+
+def choose(file):
+    """The settings that make the tool use this list."""
+    own = file.replace("lists/", "lists/priority/", 1)
+    return {"selected_list": file, "priority_list": DEFAULTS["priority_list"] if file == DEFAULTS["selected_list"] else own}
+
+
 def proxies(cfg):
     raw = cfg.get("proxies") or ""
     return [p.strip() for p in (raw if isinstance(raw, list) else raw.split(",")) if p.strip()]

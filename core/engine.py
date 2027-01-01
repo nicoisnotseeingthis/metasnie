@@ -117,6 +117,14 @@ class Engine:
                              locked_file=config.list_path(self.cfg, "locked_list"))
         return len(self.book)
 
+    def use_list(self, file):
+        """Switches to another list while it's running."""
+        self.cfg.update(config.choose(file))
+        if self.book:
+            self.book.use(config.list_path(self.cfg), config.list_path(self.cfg, "priority_list"))
+            self.log(f"now using the list {config.list_name(self.cfg)}, {len(self.book)} names")
+            self._emit("state")
+
     async def start(self):
         while self._run and not self._run.done():
             if self.running:
