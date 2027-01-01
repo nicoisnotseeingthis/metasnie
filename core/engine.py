@@ -560,15 +560,16 @@ class Engine:
         name, sniping = entry.name, bool(self.cfg.get("snipe_mode"))
         if not (trusted and sniping) and not await self._is_real(entry):
             return
-        why, dead = "", entry.key in self.book.dead
+        why, dead, guess = "", entry.key in self.book.dead, False
         holder = self.claimer.holder(entry.key)
         gone = holder and self._spawn(self.claimer.let_go(holder, entry.key), self._decisions)
         if holder and (self.claimer.just_won(holder) or not sniping) and not await gone:
             return
         if sniping and dead and not released and not self.book.just_freed(entry.key):
             status = await self.claimer.validate(name)
-            if status and status not in CLAIMABLE:
-                return await self._not_claimable(entry, moved, WHY_NOT.get(status, status))
+            if status not in CLAIMABLE and (status or not self.claimer.ready()):
+                return await self._not_claimable(entry, moved, WHY_NOT.get(status, status) or "no account could ask")
+            guess = not status
         if sniping:
             result = await self.claimer.claim(name, seen_at, None if moved or released else 0, gentle=dead and not released,
                                               patience=5.0 if moved else 60.0)
@@ -581,7 +582,7 @@ class Engine:
                 if result.kind == meta.WON:
                     return self._won(entry, result)
             why = result.detail
-            if result.kind in (meta.REJECTED, meta.LATER):
+            if result.kind in (meta.REJECTED, meta.LATER) or guess:
                 return await self._not_claimable(entry, moved, why)
         variant = await self._find_case(entry)
         if variant:
