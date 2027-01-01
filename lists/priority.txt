@@ -80,7 +80,7 @@ sin
 son
 spy
 sun
-tag
+Tag
 ten
 too
 top
