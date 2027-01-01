@@ -6,8 +6,10 @@ from . import meta
 from .storage import DamagedFile, path_of, read_json, read_names, rename_in_list, write_json
 
 HOT_DAYS = 14
+ONCE_DAYS = 2               # a name that moved only once isn't active for longer than this
 HOT_MAX = 80
-HOT_SHARE = 0.25            # of all checks, for the names that change hands a lot
+HOT_SHARE = 0.15            # of all checks, for the names that change hands a lot
+HICCUP = 5                  # more names than this in one minute is Meta answering wrong, not people moving
 FIRST_SHARE = 0.85          # of all checks, for the names on the priority list
 HOT_GAP = 0.25
 DEAD_GAP = 60.0
@@ -140,8 +142,12 @@ class NameBook:
         return True
 
     def hot_keys(self):
-        cutoff = self.wall() - HOT_DAYS * 86400
-        active = [(len(t), t[-1], k) for k, t in self.moves.items() if t and t[-1] > cutoff]
+        now, minutes = self.wall(), collections.Counter(t // 60 for times in self.moves.values() for t in times)
+        active = []
+        for k, times in self.moves.items():
+            t = [x for x in times if minutes[x // 60] <= HICCUP and x > now - HOT_DAYS * 86400]
+            if len(t) > 1 or t and t[0] > now - ONCE_DAYS * 86400:
+                active.append((len(t), t[-1], k))
         return [k for _, _, k in sorted(active, reverse=True)[:HOT_MAX] if k in self.entries]
 
     def arrange(self):
@@ -153,6 +159,11 @@ class NameBook:
             group.names = collections.deque(sorted(names, key=lambda e: e.last))
         self._extra = hot | self.priority
         self._retry = [self.entries[k] for k, d in self.dead.items() if d.get("moving") and k in self.entries]
+
+    def seconds(self, per_second):
+        """How often an active name and a priority name get their turn."""
+        hot = self.hot.seconds(per_second)
+        return hot, self.first.seconds(per_second - (len(self.hot) / hot if hot else 0))
 
     def next(self, now):
         """Everyone gets a turn; names that move a lot or have priority get extra turns in between."""
@@ -224,11 +235,14 @@ class NameBook:
             entry.last = -1e9
 
     def rename(self, entry, new):
-        old = entry.name
+        old, known = entry.name, entry.state is not None or entry.key in self.dead
         entry.rename(new)
         for path in (self.list_file, self.priority_file):
             if path and os.path.exists(path):
                 rename_in_list(path, old, new)
         self._stamp = self._file_stamp()
         self.dead.pop(entry.key, None)
-        self.moved(entry.key)
+        if known:       # otherwise the list just had other capitals, nobody did anything
+            self.moved(entry.key)
+        else:
+            self.arrange()
