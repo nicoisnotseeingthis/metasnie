@@ -16,7 +16,7 @@ from yarl import URL
 from . import config, meta
 from .report import duration
 from .speed import BLOCKED, LIMITED
-from .storage import ROOT, DamagedFile, path_of, read_json, write_json
+from .storage import ROOT, DamagedFile, path_of, read_json, read_names, write_json
 
 PLACE = path_of("state", "panel.json")
 UPDATE_EVERY = 30       # Discord is strict about changing older messages often
@@ -347,7 +347,7 @@ class Panel:
         embed.add_field(name="\u26a1 Speed", value="\n".join([
             f"**{s['per_second']:.0f}** checks a second", f"**{s['p50']:.0f}ms** per answer" if s["p50"] else "no answers yet",
             f"**{s['too_many']:,}** rate limits"]))
-        turns = [f"**{s['names']:,}** names, every **{duration(s['pass_seconds'])}**"]
+        turns = [f"List: **{config.list_name(self.engine.cfg)}**", f"**{s['names']:,}** names, every **{duration(s['pass_seconds'])}**"]
         turns += [f"**{s[n]:,}** {what}, every **{duration(s[f'{n}_seconds'])}**"
                   for n, what in (("first", "priority"), ("hot", "active")) if s[n]]
         embed.add_field(name="\U0001f4dd Names", value="\n".join(turns))
@@ -383,6 +383,7 @@ class Panel:
     def pages(self):
         return {"snipers": ("Snipers", "Lock, log in, add or remove them", "\U0001f464", self.open_snipers),
                 "names": ("Names", "See your lists, add, remove, look up", "\U0001f4dd", self.open_names),
+                "lists": ("Lists", "Switch to another list, make a new one", "\U0001f4da", self.open_lists),
                 "claims": ("Claims", "What was claimed and what was missed", "\U0001f3c6", self.open_claims),
                 "settings": ("Settings", "Claiming on or off, speed, restart", "\u2699\ufe0f", self.open_settings),
                 "log": ("Log", "What it's doing", "\U0001f4dc", self.open_log),
@@ -820,7 +821,8 @@ class Panel:
             await i.response.edit_message(content=f"With priority now: {some(plain)}." + self.where(), view=None)
         if plain:
             view.button("Give them priority" if len(plain) > 1 else "Give it priority", first, BLUE)
-        await self.say(i, (f"Added {some(new)}." if new else "Already on your list.") + self.where(), view=view)
+        await self.say(i, (f"Added {some(new)} to **{config.list_name(self.engine.cfg)}**." if new else "Already on your list.") + self.where(),
+                       view=view)
 
     async def ask_drop_names(self, i):
         await self.ask_names(i, "Remove names", self.drop)
@@ -830,10 +832,90 @@ class Panel:
         there = [n for n in names if n.lower() in book.entries]
         if not there:
             raise Problem("None of these are on your list.")
+        if len(there) >= len(book.entries):
+            raise Problem("That would leave the list empty. Add another name first, or switch to another list.")
         for key in ("selected_list", "priority_list"):
             self.shared.names(self.file(key), remove=there)
         self.update_lists()
         await self.say(i, f"Removed {some(there)}." + self.where())
+
+    # ---- lists
+
+    def lists(self):
+        """The name of each list -> its file and how many names are in it. Discord can show 25 of them."""
+        found = config.lists(self.engine.cfg)
+        return {name: (file, len(read_names(path_of(*file.split("/"))))) for name, file in list(found.items())[:25]}
+
+    def lists_page(self):
+        lists, now = self.lists(), self.engine.cfg["selected_list"]
+        embed = card("\U0001f4da Lists", "\n".join(
+            f"{chr(0x1F7E2) if file == now else chr(0x26AA)} **{name}** \u00b7 {count:,} names" for name, (file, count) in lists.items())
+            + "\n\nOnly the green one is used. Each list has its own priority names.")
+        view = View(self)
+        view.choice("Switch to another list", [
+            discord.SelectOption(label=name, value=name, description=f"{count:,} names", default=file == now)
+            for name, (file, count) in lists.items()], self.switch_list, 0)
+        view.button("New list", self.ask_list, BLUE, None, 1)
+        view.button("Delete a list", self.ask_delete, GRAY, None, 1)
+        return {"embed": embed, "view": view}
+
+    async def open_lists(self, i):
+        await self.say(i, **self.lists_page())
+
+    async def switch_list(self, i, name):
+        file, count = self.lists().get(name, ("", 0))
+        if not count:
+            raise Problem(f"{name} is empty, so there would be nothing to check." if file else "That list isn't there any more.")
+        self.engine.use_list(file)
+        for key, value in config.choose(file).items():
+            self.shared.setting(key, value)
+        self.refresh()
+        await i.response.edit_message(content=None, **self.lists_page())
+
+    async def ask_list(self, i):
+        async def go(i, title, text):
+            name, names = re.sub(r"\s+", "-", title), names_in(text)
+            taken = {n.lower() for n in (*config.lists(self.engine.cfg), "main", "priority", "locked", "text_content")}
+            if not re.fullmatch(r"[\w-]{1,30}", name):
+                raise Problem("Only letters, numbers, spaces and - in the name of a list, please.")
+            if name.lower() in taken:
+                raise Problem(f"There is a list called {name} already. Switch to it to add names.")
+            if len(config.lists(self.engine.cfg)) >= 25:
+                raise Problem("25 lists is the most that fits in Discord's menu. Delete one first.")
+            self.shared.names(f"lists/{name}.txt", add=names)
+            self.log(f"new list {name} with {len(names)} names, from the panel")
+            view = View(self)
+
+            async def use(i):
+                await self.switch_list(i, name)
+            view.button("Use it now", use, BLUE)
+            await self.say(i, f"Made the list **{name}** with {len(names):,} name{'s' * (len(names) != 1)}." + self.where(), view=view)
+        await i.response.send_modal(Ask(self, "New list", [
+            ("What it's called", "for example 3 letters", {"max_length": 30}),
+            ("Names", "with spaces, commas or new lines between them. You can add more later.",
+             {"style": discord.TextStyle.paragraph, "max_length": 4000})], go))
+
+    async def ask_delete(self, i):
+        others = {name: file for name, (file, _) in self.lists().items()
+                  if file not in (self.engine.cfg["selected_list"], config.DEFAULTS["selected_list"])}
+        if not others:
+            raise Problem("There's nothing to delete. The main list and the one that is used stay.")
+
+        async def sure(i, name):
+            async def go(i):
+                file = others[name]
+                if file == self.engine.cfg["selected_list"]:
+                    raise Problem(f"{name} is used right now. Switch to another list first.")
+                self.shared.delete(file)
+                self.shared.delete(config.choose(file)["priority_list"])
+                self.log(f"list {name} deleted from the panel")
+                await i.response.edit_message(content=f"**{name}** is deleted." + self.where(), view=None)
+            view = View(self)
+            view.button(f"Delete {name}", go, BAD)
+            await i.response.edit_message(content=f"Delete **{name}** and all its names?", view=view)
+        view = View(self)
+        view.choice("Which one?", [discord.SelectOption(label=name, value=name) for name in others], sure)
+        await self.say(i, "The main list and the one that is used aren't in here.", view=view)
 
     def where(self):
         return " GitHub gets it in a moment." if self.shared.linked else " That's only on the VPS until you link GitHub."
