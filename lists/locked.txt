@@ -1,6 +1,1 @@
 sniper 3
-fan
-sniper 1
-sniper 2
-sniper 4
-sniper 5
