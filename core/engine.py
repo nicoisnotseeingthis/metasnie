@@ -122,6 +122,7 @@ class Engine:
         self.cfg.update(config.choose(file))
         if self.book:
             self.book.use(config.list_path(self.cfg), config.list_path(self.cfg, "priority_list"))
+            self._picks.clear()
             self.log(f"now using the list {config.list_name(self.cfg)}, {len(self.book)} names")
             self._emit("state")
 
@@ -932,14 +933,14 @@ class Engine:
         lat = sorted(self.latencies)
         book, per_second = self.book, self.speed.per_second() if self.speed and self.running else 0.0
         shots = sorted(self.claimer.first_shot_ms) if self.claimer else []
+        often = book.seconds(per_second) if book else (None, None)
         return {
             "running": self.running, "paused": self.paused,
             "mode": BLOCKED if self.speed and self.speed.mode == BLOCKED else self._mode,
             "lines": len(self.lines) if self.lines else 0, "opened": self.lines.opened if self.lines else 0,
             "per_second": per_second,
             "pass_seconds": self._pass_seconds() if self.running else None,
-            "hot_seconds": book.hot.seconds(per_second) if book else None,
-            "first_seconds": book.first.seconds(per_second) if book else None, "first": len(book.first) if book else 0,
+            "hot_seconds": often[0], "first_seconds": often[1], "first": len(book.first) if book else 0,
             "names": len(book) if book else 0, "hot": len(book.hot) if book else 0,
             "dead": len(book.dead) if book else 0, "passes": book.passes if book else 0,
             "checks": self.checks, "lost": self.lost, "blocks": self.blocks,
