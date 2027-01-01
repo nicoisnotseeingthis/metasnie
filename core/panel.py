@@ -13,7 +13,7 @@ import discord
 from discord import app_commands, ui
 from yarl import URL
 
-from . import config, meta
+from . import config, meta, repo
 from .report import duration
 from .speed import BLOCKED, LIMITED
 from .storage import ROOT, DamagedFile, path_of, read_json, read_names, token_in, write_json
@@ -179,13 +179,13 @@ class Bot(discord.Client):
 
 
 class Panel:
-    def __init__(self, token, engine, shared, log, claims=(), lines=(), missed=(), restart=None):
+    def __init__(self, token, engine, shared, log, claims=(), lines=(), missed=(), restart=None, talk=None):
         self.token, self.engine, self.shared, self.log = token, engine, shared, log
-        self.claims, self.lines, self.missed, self.restart = claims, lines, missed, restart
+        self.claims, self.lines, self.missed, self.restart, self.talk = claims, lines, missed, restart, talk
         self.bot, self.owners = None, set()
         self._github, self._shown, self._told = "", None, None
         self._changed = asyncio.Event()
-        self.forms = {"sniper": self.add_sniper, "list": self.add_list}
+        self.forms = {"sniper": self.add_sniper, "list": self.add_list, "token": self.add_token}
         try:
             self.place = read_json(PLACE, {})
         except DamagedFile:
@@ -379,8 +379,9 @@ class Panel:
         turns += [f"**{s[n]:,}** {what}, every **{duration(s[f'{n}_seconds'])}**"
                   for n, what in (("first", "priority"), ("hot", "active")) if s[n]]
         embed.add_field(name="\U0001f4dd Names", value="\n".join(turns))
-        fast = sorted(c["claim"] for c in self.claims if c.get("claim"))
-        embed.add_field(name="\U0001f3c6 Claims", value="\n".join([f"**{len(self.claims)}** on the VPS"] + (
+        claims = self.all_claims()
+        fast = sorted(c["claim"] for c in claims if c.get("claim"))
+        embed.add_field(name="\U0001f3c6 Claims", value="\n".join([f"**{len(claims)}** so far"] + (
             [f"fastest **{ms(fast[0])}**", f"usually **{ms(fast[len(fast) // 2])}**"] if fast else [])))
         embed.add_field(name="\U0001f464 Snipers", inline=False,
                         value="\n".join(self.sniper_line(a) for a in s["accounts"])[:1000] or "none yet")
@@ -390,17 +391,50 @@ class Panel:
         if self.engine.catches:
             embed.add_field(name="\u26a1 Going for", inline=False,
                             value="\n".join(self.catch_line(j) for j in self.engine.catches.values())[:1024])
-        if self.claims:
+        if claims:
             embed.add_field(name="\U0001f551 Last claims", inline=False,
-                            value="\n".join(self.claim_line(c) for c in list(self.claims)[-5:][::-1])[:1024])
-        github = f"Copy on GitHub: {self._github or 'no news'}"
+                            value="\n".join(self.claim_line(c) for c in claims[:5])[:1024])
+        github = self.both(s)
         if not self.shared.linked:
             github += "\n\u26a0\ufe0f Not linked yet, so changes you make here only count on the VPS"
         elif self.shared.waiting:
             github += "\n\u23f3 Your last change is on its way to GitHub"
-        embed.add_field(name="\U0001f310 GitHub", value=github, inline=False)
+        embed.add_field(name="\U0001f517 Both copies", value=github[:1024], inline=False)
         embed.set_footer(text="Updates by itself \u00b7 only you can use the buttons")
         return embed
+
+    def github_note(self):
+        """What GitHub's copy said about itself, unless that was too long ago."""
+        return self.talk.heard if self.talk and self.talk.heard and self.talk.silent() < self.talk.LATE / 2 else None
+
+    def both(self, s):
+        claimer, cfg, there = self.engine.claimer, self.engine.cfg, self.github_note()
+        here = {"mode": s["mode"], "paused": s["paused"], "claiming": cfg["snipe_mode"], "speed": s["per_second"], "list": config.list_name(cfg),
+                "ready": len(claimer.ready()), "snipers": len(claimer.accounts)}
+
+        def line(who, n):
+            wrong = "paused" if n["paused"] else "Meta is blocking its checks" if n["mode"] == BLOCKED else "claiming is off" if not n["claiming"] \
+                else "no sniper can claim" if not n["ready"] else ""
+            return (f"{chr(0x1F7E0) if wrong else chr(0x1F7E2)} **{who}** \u00b7 {wrong or 'all good'}\n{n['speed']:.0f} checks a second \u00b7 "
+                    f"list {n['list']} \u00b7 {n['ready']} of {n['snipers']} snipers can claim")
+        rows = [line("VPS", here)]
+        try:
+            rows.append(line("GitHub", there) + f" \u00b7 heard {ago(there['at'])}" if there else
+                        f"\u26aa **GitHub** \u00b7 {self._github or 'not heard from yet'}")
+            if there and there["list"] != here["list"]:
+                rows.append("\u23f3 They use different lists right now. GitHub needs about a minute after a switch.")
+            if there and there["snipers"] != here["snipers"]:
+                rows.append("\u26a0\ufe0f They don't have the same snipers. Pick **GitHub** in the menu to send yours there.")
+        except (KeyError, TypeError, ValueError):       # a note from another version of the tool
+            rows[1:] = ["\u26aa **GitHub** \u00b7 running"]
+        return "\n".join(rows)
+
+    def all_claims(self):
+        """The ones of both copies, the newest first."""
+        there = self.talk.heard.get("claims") if self.talk and self.talk.heard else None
+        rows = [{**c, "where": "VPS"} for c in self.claims]
+        rows += [{**c, "where": "GitHub"} for c in there or () if isinstance(c, dict) and {"at", "name", "nick"} <= set(c)]
+        return sorted(rows, key=lambda c: -c["at"])
 
     def main_view(self):
         view, paused = View(self, timeout=None), self.engine.paused
@@ -464,7 +498,7 @@ class Panel:
 
     @staticmethod
     def claim_line(c):
-        return f"**{c['name']}** \u00b7 {c['nick']} \u00b7 `{ms(c.get('claim'))}` \u00b7 {ago(c['at'])}"
+        return f"**{c['name']}** \u00b7 {c['nick']} \u00b7 `{ms(c.get('claim'))}` \u00b7 {c['where']} \u00b7 {ago(c['at'])}"
 
     def pause(self, on):
         self.engine.pause(on)
@@ -748,8 +782,7 @@ class Panel:
                 await claimer.reload()
                 raise Problem(f"Meta doesn't accept that token, so I kept the old one. {NEW_TOKEN}\n-# Meta's answer: {says}")
             self.refresh()
-            await self.say(i, f"{acc.nick} is saved on the VPS" + (" and logged in" if fs else "") + ". For GitHub's copy, change it in the "
-                              "secret CREDS_JSON too.")
+            await self.say(i, f"{acc.nick} is saved on the VPS" + (" and logged in" if fs else "") + "." + await self.share_accounts())
         await i.response.send_modal(Ask(self, f"Login and email of {acc.nick}"[:45], [
             ("New fs token", "leave this empty to keep the login it has", {"max_length": 4000, "required": False}),
             ("Email", "shown in your claim messages", {"required": False, "max_length": 100, "default": acc.email or None})], go))
@@ -759,8 +792,8 @@ class Panel:
             self.engine.claimer.store.remove(acc.id)
             await self.engine.claimer.reload()
             self._changed.set()
-            await i.response.edit_message(content=f"{acc.nick} is removed from the VPS. GitHub's copy still uses it until you "
-                                                  "take it out of the secret CREDS_JSON.", view=None)
+            await i.response.edit_message(content=f"{acc.nick} is removed from the VPS.", view=None)
+            await self.say(i, (await self.share_accounts()).strip())
         view = View(self)
         view.button(f"Yes, remove {acc.nick}"[:80], go, BAD)
         await self.say(i, f"Remove **{acc.nick}** (`{acc.name}`) from the tool? The Meta account itself stays as it is.", view=view)
@@ -791,7 +824,7 @@ class Panel:
             text += f" But Meta didn't answer the login yet{f' ({acc.login_says})' if acc.login_says else ''}, so I keep trying."
         elif not acc.name:
             text += f" But I can't find a Horizon profile with the ID {profile}, so please check that number."
-        await self.say(i, text + " For GitHub's copy, add it to the secret CREDS_JSON too.")
+        await self.say(i, text + await self.share_accounts())
 
     async def ask_sniper(self, i):
         await i.response.send_modal(Ask(self, "Add a sniper", [
@@ -981,8 +1014,8 @@ class Panel:
 
     async def open_claims(self, i):
         def claimed():
-            return "\U0001f3c6 Claims on the VPS", [
-                self.claim_line(c) + (f" \u00b7 gave up {c['gave_up']}" if c.get("gave_up") else "") for c in reversed(self.claims)
+            return "\U0001f3c6 Claims", [
+                self.claim_line(c) + (f" \u00b7 gave up {c['gave_up']}" if c.get("gave_up") else "") for c in self.all_claims()
             ], 15, "\n".join, ("What was missed?", lambda i: self.flip_page(i, missed))
 
         def missed():
@@ -1030,7 +1063,7 @@ class Panel:
 
     async def open_github(self, i):
         if self.shared.linked:
-            return await self.say(i, "GitHub is linked. What you change here goes to GitHub too, and its copy starts again with it.")
+            return await self.say(i, **self.github_page())
         await i.response.defer(ephemeral=True, thinking=True)
         repo, key = await self.shared.repo(), await self.shared.make_key()
         embed = card("\U0001f310 Link GitHub", (
@@ -1053,5 +1086,81 @@ class Panel:
             raise Problem("GitHub doesn't let me in yet. Check that the whole key is there and **Allow write access** is ticked, "
                           "then press **Done** again.") from None
         self._changed.set()
-        await self.say(i, "Linked! From now on your changes go to GitHub too.")
+        await self.say(i, "Linked! From now on your changes go to GitHub too.", **self.github_page())
+
+    def github_page(self):
+        has = bool(self.engine.cfg["github_token"])
+        embed = card("\U0001f310 GitHub", (
+            "\u2705 Lists, names, locks, settings and pause go there by themselves\n"
+            + ("\u2705 Your snipers go there by themselves too" if has else
+               "\u26aa Your snipers don't go there yet. Connect them, then adding or removing one here counts there too")
+            + "\n\n" + self.both(self.engine.snapshot())
+            + "\n\n**Catch a drop** and **Change a name** always run on the VPS, so the two don't claim with the same sniper at once."))
+        view = View(self)
+        if has:
+            view.button("Send my snipers now", self.send_accounts, BLUE)
+            view.button("Restart GitHub", self.restart_github)
+        view.button("New token" if has else "Connect my snipers", self.ask_token, GRAY if has else BLUE)
+        return {"embed": embed, "view": view}
+
+    async def ask_token(self, i):
+        url = "https://github.com/settings/personal-access-tokens/new?name=sniper+panel&expires_in=366&secrets=write&actions=write"
+        name = (await self.shared.repo() or "").split("/")[-1]
+
+        async def paste(i):
+            await i.response.send_modal(Ask(self, "Token from GitHub", [
+                ("Token", "starts with github_pat_", {"max_length": 400})], self.add_token, "token"))
+        view = View(self)
+        view.button("Paste the token", paste, GOOD)
+        embed = card("\U0001f310 Connect your snipers to GitHub", (
+            f"**1.** Open [this page]({url})\n"
+            f"**2.** Under **Repository access** pick **Only select repositories** and choose `{name}`\n"
+            "**3.** Under **Permissions** there should be **Secrets** and **Actions**, both on **Read and write**. Add them if they're missing\n"
+            "**4.** Click **Generate token** and copy it\n**5.** Come back and press **Paste the token**\n\n"
+            "This replaces the accounts on GitHub with the ones on the VPS: "
+            + ", ".join(a.nick for a in self.engine.claimer.accounts) + "\n\nThe token stays on your VPS. It works for a year."))
+        await self.say(i, embed=embed, view=view)
+
+    async def add_token(self, i, token):
+        await i.response.defer(ephemeral=True, thinking=True)
+        if not re.fullmatch(r"(github_pat_|ghp_)\w{20,}", token):
+            raise Problem("That's not a GitHub token. It starts with `github_pat_`.")
+        await self._give(token)
+        self.engine.cfg["github_token"] = token
+        write_json(config.SECRETS, {**read_json(config.SECRETS, {}), "github_token": token}, private=True)
+        self.log("the snipers go to GitHub by themselves from now on")
+        await self.say(i, "Connected! GitHub has the same snipers now and starts again with them.")
+
+    async def _give(self, token):
+        try:
+            place = await self.shared.repo()
+            await repo.give_accounts(token, place, self.engine.claimer.store.load())
+            await repo.start_github(token, place)
+        except (OSError, RuntimeError, aiohttp.ClientError, asyncio.TimeoutError, ImportError) as e:
+            self.log(f"could not send the snipers to GitHub: {e}", "warn")
+            raise Problem(f"GitHub didn't take the snipers: {e or type(e).__name__}.") from None
+
+    async def share_accounts(self):
+        token = self.engine.cfg["github_token"]
+        if not token:
+            return " GitHub doesn't know that yet. Pick **GitHub** in the menu to connect your snipers."
+        try:
+            await self._give(token)
+            return " GitHub has it too and starts again with it."
+        except Problem as e:
+            return f" {e}"
+
+    async def send_accounts(self, i):
+        await i.response.defer(ephemeral=True, thinking=True)
+        await self._give(self.engine.cfg["github_token"])
+        await self.say(i, "Done, GitHub has the same snipers now and starts again with them.")
+
+    async def restart_github(self, i):
+        await i.response.defer(ephemeral=True, thinking=True)
+        try:
+            await repo.start_github(self.engine.cfg["github_token"], await self.shared.repo())
+        except (OSError, RuntimeError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+            raise Problem(f"That didn't work: {e or type(e).__name__}.") from None
+        self.log("GitHub's copy restarted from the panel")
+        await self.say(i, "GitHub's copy is starting again. It needs about a minute.")
 

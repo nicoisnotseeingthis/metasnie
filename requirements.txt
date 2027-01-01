@@ -3,3 +3,4 @@ certifi
 customtkinter>=5.2.2
 uvloop>=0.19; sys_platform != "win32"
 discord.py>=2.4
+pynacl>=1.5

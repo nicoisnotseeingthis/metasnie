@@ -57,10 +57,10 @@ class Panel(Tool):
         await self.shows(panel, "**1** priority, every")
         self.meta.taken.discard("name7")
         await self.shows(panel, "**name7** \u00b7 sniper 1")
-        self.assertIn("**1** on the VPS", words(self.discord.messages[panel["id"]]))
+        self.assertIn("**1** so far", words(self.discord.messages[panel["id"]]))
         claims = await self.discord.pick(panel, "claims")
         self.assertTrue(claims["flags"] & 64)
-        self.assertRegex(words(claims), r"\*\*name7\*\* \u00b7 sniper 1 \u00b7 `[\d,]+ms` \u00b7 <t:\d+:R>")
+        self.assertRegex(words(claims), r"\*\*name7\*\* \u00b7 sniper 1 \u00b7 `[\d,]+ms` \u00b7 VPS \u00b7 <t:\d+:R>")
         self.assertIn("CLAIMED name7", words(await self.discord.pick(panel, "log")))
         moved = await self.discord.command()
         await self.until(lambda: panel["id"] not in self.discord.messages)      # only one panel at a time

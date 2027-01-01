@@ -13,7 +13,7 @@ import time
 
 from core import config, report, trace
 from core.engine import Engine
-from core.repo import Shared, git
+from core.repo import Shared, Talk, git
 from core.storage import ROOT, Accounts, DamagedFile, path_of, read_json, write_json, write_text
 
 try:
@@ -33,6 +33,8 @@ LOOK_FOR_BOT = 5
 TIME_TO_CLOSE = 600
 REQUESTS = path_of("state", "requests.log")
 CLAIMS = path_of("state", "claims.json")
+QUIET = path_of("state", "quiet.json")      # whether Discord knows already that the other copy is silent
+FIRST_NOTE = 8
 
 
 def say(text, tag="info"):
@@ -119,7 +121,10 @@ class Runner:
         self.sync = None
         if os.environ.get("GITHUB_ACTIONS"):
             self.sync = ListSync([config.list_path(self.cfg), config.list_path(self.cfg, "priority_list")])
-        self._news = self.panel = self._panel = None
+        self.talk = Talk("VPS", "GitHub", self.shared.push_note) if self.server else \
+            Talk("GitHub", "VPS", lambda commit, place: git("push", "-q", "origin", f"+{commit}:{place}")) if self.sync else None
+        self._news = self.panel = self._panel = self._talking = None
+        self._since = round(time.time())
         self._mark = self._begin = time.monotonic()
 
     def log(self, text, tag="info"):
@@ -134,7 +139,7 @@ class Runner:
         elif kind == "claimed":
             self.stats.data["claims"].append(info["name"])
             self.claims.append({"at": round(time.time()), **{k: info[k] for k in ("name", "nick", "claim", "took", "gave_up")}})
-            if self.server:
+            if self.server or self.sync:
                 write_json(CLAIMS, list(self.claims))
             if self.panel:
                 self.panel.refresh()
@@ -186,8 +191,12 @@ class Runner:
             if self.server:
                 self._news = asyncio.ensure_future(self._look_for_news(stop))
                 self._panel = asyncio.ensure_future(self._run_panel())
+            if self.talk:
+                self._talking = asyncio.ensure_future(self._talk())
             await self._watch(stop, limit)
         finally:
+            if self._talking:
+                self._talking.cancel()
             if self._news:
                 self._news.cancel()
             await self._close_panel()
@@ -198,6 +207,52 @@ class Runner:
                 await self.sync.close()
         return 0
 
+    def note(self):
+        """How this copy is doing. Everybody can read it, so there is nothing about the accounts in it but their names."""
+        snap, claimer = self.engine.snapshot(), self.engine.claimer
+        return {"at": round(time.time()), "since": self._since, "mode": snap["mode"], "paused": snap["paused"], "speed": round(snap["per_second"]),
+                "list": config.list_name(self.cfg), "names": snap["names"], "claiming": bool(self.cfg["snipe_mode"]),
+                "snipers": len(claimer.accounts), "ready": len(claimer.ready()), "claimed": len(self.claims), "claims": list(self.claims)[-20:]}
+
+    async def _talk(self):
+        said = None
+        await asyncio.sleep(FIRST_NOTE)
+        while True:
+            try:
+                await self.talk.tell(self.note())
+                await self.talk.hear()
+                said = None
+            except (OSError, RuntimeError) as e:
+                if str(e) != said:
+                    said = str(e)
+                    self.log(f"could not talk to the other copy: {e}", "warn")
+            if self.panel:
+                self.panel.refresh()
+            if self.sync:
+                self._is_vps_there()
+            await asyncio.sleep(self.talk.EVERY)
+
+    def _is_vps_there(self):
+        """When the VPS is down, its panel is too, so only this copy can tell."""
+        silent = self.talk.silent()
+        if silent is None:
+            return
+        try:
+            known = bool(read_json(QUIET, False))
+        except DamagedFile:
+            known = False
+        quiet = silent > self.talk.LATE
+        if quiet == known:
+            return
+        write_json(QUIET, quiet)
+        self.log("the VPS went quiet" if quiet else "the VPS is back", "warn" if quiet else "info")
+        if quiet:
+            self.engine.discord.problem("The VPS went quiet", (
+                f"Nothing from it for {report.duration(silent)}, so the panel is probably off too. GitHub's copy goes on.\n\n"
+                "If it doesn't come back, press **Reboot** on the Linode website."))
+        else:
+            self.engine.discord.good("The VPS is back", "Both copies are running again.")
+
     async def _run_panel(self):
         """Starts as soon as --panel has saved a token, and again when that one is replaced."""
         used = ""
@@ -207,7 +262,7 @@ class Runner:
                 used = token
                 try:
                     from core.panel import Panel
-                    self.panel = Panel(token, self.engine, self.shared, self.log, self.claims, self.lines, self.missed, self._stop.set)
+                    self.panel = Panel(token, self.engine, self.shared, self.log, self.claims, self.lines, self.missed, self._stop.set, self.talk)
                     await self.panel.run()
                 except Exception as e:
                     self.log(f"no Discord panel: {e!r}", "warn")

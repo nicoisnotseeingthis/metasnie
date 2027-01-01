@@ -146,6 +146,9 @@ class Discord:
     def problem(self, title, text):
         self.post({"title": title, "description": text[:1500], "color": COLORS["problem"]})
 
+    def good(self, title, text):
+        self.post({"title": title, "description": text[:1500], "color": COLORS["claimed"]})
+
     def renamed(self, old, new):
         if not self.url:
             return
