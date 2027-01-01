@@ -3,6 +3,7 @@ import os
 import re
 import threading
 import time
+from urllib.parse import quote
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _lock = threading.RLock()
@@ -86,6 +87,14 @@ def rename_in_list(path, old, new):
         write_text(path, "\n".join(new if r.strip() == old else r for r in rows) + "\n")
 
 
+def token_in(text):
+    """The fs token, also when it comes with the rest of the cookies, as an export or as a row from the browser's tools."""
+    found = (re.search(r'"name"\s*:\s*"fs"[^{}]*?"value"\s*:\s*"([^"]+)"', text) or re.search(r'"value"\s*:\s*"([^"]+)"[^{}]*?"name"\s*:\s*"fs"', text)
+             or re.search(r"""(?:^|[\s;,{"'])fs["']?\s*[=:]\s*["']?([^"';,\s}]+)""", text) or re.search(r"(?:^|\n)\s*fs\s+(\S+)", text))
+    token = "".join((found[1] if found else text).split()).strip("\"';,")
+    return token if "%" in token else quote(token, safe="-_.~")     # some tools show it decoded, but Meta wants it the other way
+
+
 class Accounts:
     FIELDS = {"label": None, "email": None, "username": None, "sniped": None, "rate_limited": False,
               "rate_limited_since": None, "sniper_enabled": True, "locked": False}
@@ -128,7 +137,7 @@ class Accounts:
     def add(self, profile_id, fs, username=None):
         with _lock:
             rows = [r for r in self.load() if r["PROFILE_ID"] != profile_id.strip()]
-            rows.append({"PROFILE_ID": profile_id.strip(), "fs": fs.strip(), **self.FIELDS,
+            rows.append({"PROFILE_ID": profile_id.strip(), "fs": token_in(fs), **self.FIELDS,
                          "username": username or None})
             self.save(rows)
 

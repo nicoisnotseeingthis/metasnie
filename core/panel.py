@@ -16,7 +16,7 @@ from yarl import URL
 from . import config, meta
 from .report import duration
 from .speed import BLOCKED, LIMITED
-from .storage import ROOT, DamagedFile, path_of, read_json, read_names, write_json
+from .storage import ROOT, DamagedFile, path_of, read_json, read_names, token_in, write_json
 
 PLACE = path_of("state", "panel.json")
 UPDATE_EVERY = 30       # Discord is strict about changing older messages often
@@ -24,6 +24,8 @@ GITHUB_EVERY = 300
 RIGHTS = discord.Permissions(view_channel=True, send_messages=True, embed_links=True, read_message_history=True)
 COLOR, RED = 0x2F6FED, 0xED4245
 SPEEDS = (500, 400, 300, 200, 100)
+NEW_TOKEN = ("Most often it's dead because that account was logged out in the browser. Log in again in a private window, copy the "
+             "cookie called **fs**, and close the window without logging out.")
 NAME = re.compile(r"[A-Za-z0-9._-]{1,40}")
 GRAY, BLUE = discord.ButtonStyle.secondary, discord.ButtonStyle.primary
 GOOD, BAD = discord.ButtonStyle.success, discord.ButtonStyle.danger
@@ -356,6 +358,9 @@ class Panel:
             [f"fastest **{ms(fast[0])}**", f"usually **{ms(fast[len(fast) // 2])}**"] if fast else [])))
         embed.add_field(name="\U0001f464 Snipers", inline=False,
                         value="\n".join(self.sniper_line(a) for a in s["accounts"])[:1000] or "none yet")
+        if s["accounts"] and all(self.locked(a) for a in self.engine.claimer.accounts):
+            embed.add_field(name="\u26a0\ufe0f All snipers are locked", inline=False,
+                            value="So nothing gets claimed by itself. Unlock one, or add another sniper.")
         if self.engine.catches:
             embed.add_field(name="\u26a1 Going for", inline=False,
                             value="\n".join(self.catch_line(j) for j in self.engine.catches.values())[:1024])
@@ -708,18 +713,19 @@ class Panel:
     async def ask_edit(self, i, acc):
         async def go(i, fs, email):
             await i.response.defer(ephemeral=True, thinking=True)
-            claimer, old = self.engine.claimer, self.account(acc.id).fs
+            claimer, old, fs = self.engine.claimer, self.account(acc.id).fs, token_in(fs)
             claimer.store.update(acc.id, email=email or None, **({"fs": fs} if fs else {}))
             await claimer.reload()
             if fs and self.account(acc.id).login_ok is False:
+                says = self.account(acc.id).login_says
                 claimer.store.update(acc.id, fs=old)
                 await claimer.reload()
-                raise Problem("Meta doesn't accept that token, so I kept the old one.")
+                raise Problem(f"Meta doesn't accept that token, so I kept the old one. {NEW_TOKEN}\n-# Meta's answer: {says}")
             self.refresh()
             await self.say(i, f"{acc.nick} is saved on the VPS" + (" and logged in" if fs else "") + ". For GitHub's copy, change it in the "
                               "secret CREDS_JSON too.")
         await i.response.send_modal(Ask(self, f"Login and email of {acc.nick}"[:45], [
-            ("New fs token", "leave this empty to keep the login it has", {"max_length": 1000, "required": False}),
+            ("New fs token", "leave this empty to keep the login it has", {"max_length": 4000, "required": False}),
             ("Email", "shown in your claim messages", {"required": False, "max_length": 100, "default": acc.email or None})], go))
 
     async def ask_remove(self, i, acc):
@@ -735,25 +741,36 @@ class Panel:
 
     async def ask_sniper(self, i):
         async def go(i, nick, email, profile, fs):
-            if not profile.isdigit():
-                raise Problem("The profile ID is a long number.")
-            claimer = self.engine.claimer
+            number = re.search(r"profiles?/(\d+)", profile) or re.search(r"\d{6,}", profile) or re.fullmatch(r"\d+", profile)
+            if not number:
+                raise Problem("That's not a profile ID. It's the long number in the address when you open "
+                              "accountscenter.meta.com \u2192 Profiles \u2192 that profile. You can also paste the whole address.")
+            claimer, profile, fs = self.engine.claimer, number[number.lastindex or 0], token_in(fs)
+            if any(a.nick.lower() == nick.lower() for a in claimer.accounts):
+                raise Problem(f"There is a {nick} already, so call this one something else.")
             if any(r["PROFILE_ID"] == profile for r in claimer.store.load()):
                 raise Problem("That one is already there. Pick it in the list and press **Login and email** instead.")
             await i.response.defer(ephemeral=True, thinking=True)
             claimer.store.add(profile, fs)
             claimer.store.update(profile, label=nick, email=email or None)
             await claimer.reload()
-            if self.account(profile).login_ok is False:
+            acc = self.account(profile)
+            if acc.login_ok is False:
                 claimer.store.remove(profile)
                 await claimer.reload()
-                raise Problem("Meta doesn't accept that token, so I didn't add it.")
+                self.log(f"{nick} not added, Meta didn't accept its token ({acc.login_says})", "warn")
+                raise Problem(f"Meta doesn't accept that token, so I didn't add it. {NEW_TOKEN}\n-# Meta's answer: {acc.login_says}")
             self._changed.set()
-            await self.say(i, f"{nick} is added on the VPS. For GitHub's copy, add it to the secret CREDS_JSON too.")
+            text = f"{nick} is added on the VPS" + (f" and logged in as **{acc.name}**." if acc.tokens and acc.name else ".")
+            if not acc.tokens:
+                text += f" But Meta didn't answer the login yet{f' ({acc.login_says})' if acc.login_says else ''}, so I keep trying."
+            elif not acc.name:
+                text += f" But I can't find a Horizon profile with the ID {profile}, so please check that number."
+            await self.say(i, text + " For GitHub's copy, add it to the secret CREDS_JSON too.")
         await i.response.send_modal(Ask(self, "Add a sniper", [
             ("What to call it", f"sniper {len(self.engine.claimer.accounts) + 1}", {"max_length": 40}),
-            ("Email", "only shown on Discord", {"required": False}), ("Profile ID", "PROFILE_ID, a long number", {"max_length": 40}),
-            ("fs token", "it goes through Discord to your VPS", {"max_length": 1000})], go))
+            ("Email", "only shown on Discord", {"required": False}), ("Profile ID", "the long number, or the address with it", {"max_length": 300}),
+            ("fs token", "the value of the cookie called fs", {"max_length": 4000})], go))
 
     # ---- names
 

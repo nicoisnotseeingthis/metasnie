@@ -82,6 +82,10 @@ def parse_tokens(page):
     return tokens if tokens["fb_dtsg"] and tokens["lsd"] else None
 
 
+def parse_title(page):
+    return " ".join((_find(r"<title[^>]*>([^<]*)", page) or "").split())[:60]
+
+
 def parse_username(page):
     for pattern in (r'"display_name_ignore_block"\s*:\s*"([^"]+)"',
                     r'<meta property="og:title" content="Check out ([^\'"]+)&#039;s profile',
