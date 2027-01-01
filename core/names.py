@@ -8,7 +8,7 @@ from .storage import DamagedFile, path_of, read_json, read_names, rename_in_list
 HOT_DAYS = 14
 HOT_MAX = 80
 HOT_SHARE = 0.25            # of all checks, for the names that change hands a lot
-FIRST_SHARE = 0.4           # of all checks, for the names on the priority list
+FIRST_SHARE = 0.85          # of all checks, for the names on the priority list
 HOT_GAP = 0.25
 DEAD_GAP = 60.0
 RETRY = (60, 300, 900, 3600, 3 * 3600, 6 * 3600)

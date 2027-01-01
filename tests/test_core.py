@@ -183,13 +183,13 @@ class Names(unittest.TestCase):
         book = self.book(rows, "\n".join(rows[:400]) + "\n")
         book.moved("n5")
         book.moved("n2000")
-        self.picks(book, 20, 500)
-        self.now += 20
-        got = collections.Counter(self.picks(book, 40, 500))
-        gaps = {name: 40 / got[name] for name in rows}
+        self.picks(book, 60, 500)
+        self.now += 60
+        got = collections.Counter(self.picks(book, 300, 500))
+        gaps = {name: 300 / got[name] for name in rows}
         self.assertLess(max(gaps["n5"], gaps["n2000"]), 0.3)
-        self.assertLess(max(gaps[n] for n in rows[:400] if n != "n5"), 2.6)
-        self.assertLess(max(gaps[n] for n in rows[400:]), 8.5)
+        self.assertLess(max(gaps[n] for n in rows[:400] if n != "n5"), 1.2)
+        self.assertLess(max(gaps[n] for n in rows[400:]), 32)
 
     def test_when_everything_has_priority_nothing_is_forgotten(self):
         rows = [f"n{i}" for i in range(1000)]
