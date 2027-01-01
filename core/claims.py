@@ -46,6 +46,7 @@ class Account:
         self.tokens = None
         self.form = self.headers = None
         self.login_ok = None
+        self.login_says = ""            # what came instead of the page that only somebody who is logged in gets
         self.cool_until = 0.0
         self.strikes = 0
         self.last_in_line_until = 0.0
@@ -180,6 +181,7 @@ class Claimer:
                 self._log(f"{acc.label}: could not reach Meta ({type(e).__name__}), retrying", "warn")
             return False
         tokens = meta.parse_tokens(page)
+        acc.login_says = "" if tokens else f"HTTP {status}, {meta.parse_title(page) or 'no title'}"
         if tokens:
             acc.tokens = tokens
             acc.form = meta.gql_form(tokens, meta.CLAIM_OP, acc.id)
