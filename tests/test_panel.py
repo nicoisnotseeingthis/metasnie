@@ -62,6 +62,10 @@ class Panel(Tool):
         self.assertTrue(claims["flags"] & 64)
         self.assertRegex(words(claims), r"\*\*name7\*\* \u00b7 sniper 1 \u00b7 `[\d,]+ms` \u00b7 VPS \u00b7 <t:\d+:R>")
         self.assertIn("CLAIMED name7", words(await self.discord.pick(panel, "log")))
+        sniper = await self.discord.pick(await self.discord.pick(panel, "snipers"), "1")
+        self.assertRegex(words(sniper), r"Last claim\n\*\*name7\*\*")
+        for page in ("names", "lists", "settings"):
+            self.assertNotIn("didn't work", words(await self.discord.pick(panel, page)))
         moved = await self.discord.command()
         await self.until(lambda: panel["id"] not in self.discord.messages)      # only one panel at a time
         self.assertIn(moved["id"], self.discord.messages)

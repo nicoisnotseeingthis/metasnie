@@ -61,7 +61,7 @@ class Speed:
         return sum(ok for _, ok, _ in last) / len(last) if last else 0.0
 
     def answered(self, seconds, now):
-        return sum(ok for t, ok, _ in self._history if t > now - seconds) + self._ok
+        return sum(ok for t, ok, _ in list(self._history) if t > now - seconds) + self._ok
 
     def _since(self, start):
         rows = [r for r in self._history if r[0] > start]
