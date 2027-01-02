@@ -6,6 +6,7 @@ import io
 import logging
 import os
 import re
+import time
 from datetime import datetime
 
 import aiohttp
@@ -19,7 +20,9 @@ from .speed import BLOCKED, LIMITED
 from .storage import ROOT, DamagedFile, path_of, read_json, read_names, token_in, write_json
 
 PLACE = path_of("state", "panel.json")
-UPDATE_EVERY = 30       # Discord is strict about changing older messages often
+LIVE_EVERY = 5
+LIVE_FOR = 55 * 60      # Discord is strict about changing messages often when they are older than an hour
+UPDATE_EVERY = 30
 GITHUB_EVERY = 300
 RIGHTS = discord.Permissions(view_channel=True, send_messages=True, embed_links=True, read_message_history=True)
 COLOR, RED = 0x2F6FED, 0xED4245
@@ -183,7 +186,7 @@ class Panel:
         self.token, self.engine, self.shared, self.log = token, engine, shared, log
         self.claims, self.lines, self.missed, self.restart, self.talk = claims, lines, missed, restart, talk
         self.bot, self.owners = None, set()
-        self._github, self._shown, self._told = "", None, None
+        self._github, self._shown, self._buttons, self._told = "", None, None, None
         self._changed = asyncio.Event()
         self.forms = {"sniper": self.add_sniper, "list": self.add_list, "token": self.add_token}
         try:
@@ -255,7 +258,7 @@ class Panel:
         self._changed.set()
         while not bot.is_closed():
             with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self._changed.wait(), UPDATE_EVERY)
+                await asyncio.wait_for(self._changed.wait(), LIVE_EVERY if self.live else UPDATE_EVERY)
             self._changed.clear()
             await self._place_command(bot)
             if self.home and self.place.get("channel") != self.home:
@@ -266,17 +269,25 @@ class Panel:
                 continue
             if "message" not in self.place:
                 continue
-            embed = self.main_embed()
+            embed, view, where = self.main_embed(), self.main_view(), self.place["message"]
             if embed.to_dict() == self._shown:
                 continue
+            # the buttons and the menu are only sent when they have to be, so nothing closes while somebody is choosing
+            buttons = {} if self._shown and view.to_components() == self._buttons else {"view": view}
             try:
-                message = bot.get_partial_messageable(self.place["channel"]).get_partial_message(self.place["message"])
-                await message.edit(embed=embed, view=self.main_view())
-                self._shown = embed.to_dict()
+                message = bot.get_partial_messageable(self.place["channel"]).get_partial_message(where)
+                await asyncio.wait_for(message.edit(embed=embed, **buttons), 20)
+                if where == self.place.get("message"):
+                    self._shown, self._buttons = embed.to_dict(), view.to_components()
             except discord.NotFound:
                 self._remember(channel=None, message=None)
             except (discord.HTTPException, OSError, asyncio.TimeoutError) as e:
                 self._tell(f"could not update the panel: {e}")
+
+    @property
+    def live(self):
+        message = self.place.get("message")
+        return bool(message) and time.time() - discord.utils.snowflake_time(message).timestamp() < LIVE_FOR
 
     def _tell(self, text):
         if text != self._told:
@@ -289,7 +300,7 @@ class Panel:
 
     async def _post(self, channel):
         old = self.place
-        message = await self.bot.get_partial_messageable(channel).send(embed=self.main_embed(), view=self.main_view())
+        message = await self.bot.get_partial_messageable(channel).send(embed=self.main_embed(True), view=self.main_view())
         self._remember(channel=channel, message=message.id)
         await self._drop(old)
 
@@ -357,7 +368,7 @@ class Panel:
     async def open_here(self, i):
         if i.guild_id and not (i.app_permissions.view_channel and i.app_permissions.send_messages):
             raise Problem("I can't write in this channel. Give the bot access to it first: Edit Channel, Permissions, add the bot.")
-        old, embed = self.place, self.main_embed()
+        old, embed = self.place, self.main_embed(True)
         await i.response.send_message(embed=embed, view=self.main_view())
         message = await i.original_response()
         self._remember(channel=i.channel_id, message=message.id)
@@ -365,7 +376,7 @@ class Panel:
 
     # ---- the message everybody in the channel sees
 
-    def main_embed(self):
+    def main_embed(self, live=None):
         s = self.engine.snapshot()
         bad = s["mode"] == BLOCKED or not s["running"]
         state = "\u23f8\ufe0f Paused" if s["paused"] else "\U0001f534 Stopped" if not s["running"] else \
@@ -373,7 +384,7 @@ class Panel:
             "\U0001f7e0 Running a bit slower right now" if s["mode"] == LIMITED else "\U0001f7e2 Running at full speed"
         embed = card("\U0001f3af Sniper panel", f"### {state}", RED if bad and not s["paused"] else COLOR)
         embed.add_field(name="\u26a1 Speed", value="\n".join([
-            f"**{s['per_second']:.0f}** checks a second", f"**{s['p50']:.0f}ms** per answer" if s["p50"] else "no answers yet",
+            f"**{s['per_second']:.0f}** checks a second", "**{:.0f}ms** per answer\n{:.0f}ms to {:.0f}ms".format(*s["live"]) if s["live"] else "no answers right now",
             f"**{s['too_many']:,}** rate limits"]))
         turns = [f"List: **{config.list_name(self.engine.cfg)}**", f"**{s['names']:,}** names, every **{duration(s['pass_seconds'])}**"]
         turns += [f"**{s[n]:,}** {what}, every **{duration(s[f'{n}_seconds'])}**"
@@ -400,7 +411,8 @@ class Panel:
         elif self.shared.waiting:
             github += "\n\u23f3 Your last change is on its way to GitHub"
         embed.add_field(name="\U0001f517 Both copies", value=github[:1024], inline=False)
-        embed.set_footer(text="Updates by itself \u00b7 only you can use the buttons")
+        embed.set_footer(text=f"Live, changes every {LIVE_EVERY} seconds" if self.live or live else
+                         f"Changes every {UPDATE_EVERY} seconds \u00b7 type /panel to make it live again")
         return embed
 
     def github_note(self):
@@ -565,9 +577,9 @@ class Panel:
         embed.add_field(name="Status", value=self.engine.claimer.status(acc))
         embed.add_field(name="Login", value=login)
         embed.add_field(name="Email", value=acc.email or "none saved")
-        last = next((c for c in reversed(self.claims) if c["nick"] == acc.nick), None)
+        last = next((c for c in self.all_claims() if c["nick"] == acc.nick), None)
         if last:
-            embed.add_field(name="Last claim on the VPS", value=self.claim_line(last), inline=False)
+            embed.add_field(name="Last claim", value=self.claim_line(last), inline=False)
         embed.set_footer(text="Locked: keeps its name. Unlocked: can give it up for a new name from your list.")
         return embed
 

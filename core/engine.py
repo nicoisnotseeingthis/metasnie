@@ -20,6 +20,7 @@ CARRY_ON_AFTER = 5
 EXTRA_DIALS = 8
 UNCONFIRMED_PER_MINUTE = 6
 SANITY_EVERY = 30
+LIVE = 5                    # seconds of answers that count as 'right now'
 ASK_EVERY = 15              # one question about one of the names that Meta doesn't hand out
 NO_ANSWER = "none"
 ANSWERS = {meta.TAKEN: "taken", meta.FREE: "looks free", meta.RATE: "TOO MANY REQUESTS", meta.UNKNOWN: "strange answer",
@@ -930,7 +931,10 @@ class Engine:
     # ---- numbers for the screen and the reports
 
     def snapshot(self):
-        lat = sorted(self.latencies)
+        lately = list(self.latencies)
+        lat = sorted(lately)
+        answers = self.speed.answered(LIVE, time.monotonic()) if self.speed and self.running else 0
+        live = sorted(lately[-answers:]) if answers else []
         book, per_second = self.book, self.speed.per_second() if self.speed and self.running else 0.0
         shots = sorted(self.claimer.first_shot_ms) if self.claimer else []
         often = book.seconds(per_second) if book else (None, None)
@@ -948,6 +952,7 @@ class Engine:
             "refused": [book.entries[k].name for k in book.dead if k in book.entries] if book else [],
             "found": self.found, "claimed": self.claimed, "renamed": self.renamed,
             "p50": lat[len(lat) // 2] * 1000 if lat else None,
+            "live": [x * 1000 for x in (live[len(live) // 2], live[0], live[-1])] if live else None,
             "p95": lat[int(len(lat) * 0.95)] * 1000 if lat else None,
             "shots": self.claimer.shots if self.claimer else 0,
             "cooldowns": self.claimer.cooldowns if self.claimer else 0,
