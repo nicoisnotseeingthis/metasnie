@@ -1,2 +1,5 @@
 sniper 3
-Sniper9
+sniper 1
+sniper 2
+sniper 4
+sniper 5
